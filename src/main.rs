@@ -112,6 +112,15 @@ extern "C" {
         revert_to: libc::c_int,
         time: libc::c_ulong,
     ) -> libc::c_int;
+    fn XDefaultRootWindow(display: *mut libc::c_void) -> libc::c_ulong;
+    fn XUngrabPointer(display: *mut libc::c_void, time: libc::c_ulong) -> libc::c_int;
+    fn XSendEvent(
+        display: *mut libc::c_void,
+        w: libc::c_ulong,
+        propagate: libc::c_int,
+        event_mask: libc::c_long,
+        event_send: *mut libc::c_void,
+    ) -> libc::c_int;
     fn XFree(data: *mut libc::c_void) -> libc::c_int;
     fn XFlush(display: *mut libc::c_void) -> libc::c_int;
 
@@ -377,6 +386,56 @@ fn focus_x11_window(handles: Option<(*mut libc::c_void, libc::c_ulong)>) {
             XSetInputFocus(dpy, win, 2, 0);
             XFlush(dpy);
         }
+    }
+}
+
+/// Hand off window dragging natively to the X11 Window Manager (Mutter) via EWMH `_NET_WM_MOVERESIZE`.
+/// Eliminates MotionNotify -> XMoveWindow feedback loops that freeze GNOME/Mutter at screen edges.
+fn start_x11_wm_move(
+    handles: Option<(*mut libc::c_void, libc::c_ulong)>,
+    gx: i32,
+    gy: i32,
+) -> bool {
+    let Some((dpy, win)) = handles else {
+        return false;
+    };
+    unsafe {
+        let root = XDefaultRootWindow(dpy);
+        let atom_name = std::ffi::CString::new("_NET_WM_MOVERESIZE").unwrap();
+        let move_resize_atom = XInternAtom(dpy, atom_name.as_ptr(), 0);
+        if move_resize_atom == 0 {
+            return false;
+        }
+        // Release X11's implicit button-press grab so Mutter immediately acquires the drag grab
+        XUngrabPointer(dpy, 0);
+
+        #[repr(C)]
+        union XEventBuf {
+            client: std::mem::ManuallyDrop<XClientMessageEventRaw>,
+            pad: [libc::c_long; 24],
+        }
+        let mut ev = XEventBuf { pad: [0; 24] };
+        ev.client = std::mem::ManuallyDrop::new(XClientMessageEventRaw {
+            type_: 33, // ClientMessage
+            serial: 0,
+            send_event: 1,
+            display: dpy,
+            window: win,
+            message_type: move_resize_atom,
+            format: 32,
+            data: [
+                gx as libc::c_long,
+                gy as libc::c_long,
+                8, // _NET_WM_MOVERESIZE_MOVE
+                1, // Button1
+                1, // Source: normal application
+            ],
+        });
+        // SubstructureRedirectMask (1 << 20) | SubstructureNotifyMask (1 << 19)
+        let mask: libc::c_long = (1 << 20) | (1 << 19);
+        XSendEvent(dpy, root, 0, mask, &mut ev as *mut _ as *mut libc::c_void);
+        XFlush(dpy);
+        true
     }
 }
 
@@ -774,17 +833,24 @@ fn main() {
                                 && drag_move_start.is_none(),
                         );
 
-                        if let Some((gx0, gy0, wx0, wy0, ref mut dragging)) = drag_move_start {
+                        if let Some((gx0, gy0, wx0, wy0, dragging)) = drag_move_start {
                             let (gx, gy) = sdl_global_mouse();
                             let dist = ((gx - gx0) as f64).hypot((gy - gy0) as f64);
-                            if *dragging || dist > 4.0 {
-                                *dragging = true;
+                            if dragging || dist > 4.0 {
                                 pending_single_click = None;
                                 if !state.fullscreen {
-                                    window.set_position(
-                                        sdl2::video::WindowPos::Positioned(wx0 + (gx - gx0)),
-                                        sdl2::video::WindowPos::Positioned(wy0 + (gy - gy0)),
-                                    );
+                                    if start_x11_wm_move(x11_handles, gx, gy) {
+                                        // Native WM now owns the drag smoothly (no edge-freeze!)
+                                        drag_move_start = None;
+                                    } else {
+                                        drag_move_start = Some((gx0, gy0, wx0, wy0, true));
+                                        window.set_position(
+                                            sdl2::video::WindowPos::Positioned(wx0 + (gx - gx0)),
+                                            sdl2::video::WindowPos::Positioned(wy0 + (gy - gy0)),
+                                        );
+                                    }
+                                } else {
+                                    drag_move_start = None;
                                 }
                             }
                         }
