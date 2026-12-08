@@ -31,17 +31,34 @@ Reproductor de video minimalista, ultrarrápido y acelerado por GPU para Linux, 
 | Ocultar siempre controles / modo auto-ocultar | `1` (ocultar siempre) / `2` (auto-ocultar al salir el mouse) |
 | Escala interna del video (Numpad) | `Numpad 9` / `1` (zoom parejo), `8` / `2` (alto), `6` / `4` (ancho), `5` (restablecer) |
 
-## Requisitos y compilación (Ubuntu / Zorin / Debian)
+## Instalación
+
+### 1. Paquete `.deb` (Ubuntu / Zorin OS / Debian / Pop!_OS / Mint)
+Descarga `mpc-rs_0.1.0_amd64.deb` desde la sección [**Releases**](https://github.com/Maxdesigna7x/mpc-rs/releases) e instálalo con:
+
+```bash
+sudo apt install ./mpc-rs_0.1.0_amd64.deb
+```
+
+### 2. Flatpak
+Puedes compilar e instalar el paquete Flatpak usando el manifiesto incluido en [`packaging/flatpak/io.github.maxdesigna7x.mpc_rs.yml`](packaging/flatpak/io.github.maxdesigna7x.mpc_rs.yml):
+
+```bash
+flatpak-builder --user --install --force-clean build-flatpak packaging/flatpak/io.github.maxdesigna7x.mpc_rs.yml
+flatpak run io.github.maxdesigna7x.mpc_rs /ruta/al/video.mp4
+```
+
+### 3. Compilar desde código fuente
 
 ```bash
 sudo apt update && sudo apt install -y build-essential pkg-config libmpv-dev libsdl2-dev libx11-dev libxext-dev ffmpeg
 cargo build --release
+./target/release/mpc-rs /ruta/al/video.mp4
 ```
 
-El binario compilado queda en `target/release/mpc-rs`.
-
+Para generar tu propio `.deb`:
 ```bash
-./target/release/mpc-rs /ruta/al/video.mp4
+bash packaging/build-deb.sh 0.1.0
 ```
 
 ## Arquitectura

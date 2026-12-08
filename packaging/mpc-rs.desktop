@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=MPC-RS
+GenericName=Video Player
+Comment=Minimalist, ultra-fast GPU-accelerated video player in Rust
+Exec=/usr/bin/mpc-rs %U
+TryExec=/usr/bin/mpc-rs
+Icon=mpc-rs
+StartupNotify=true
+Terminal=false
+Categories=AudioVideo;Player;Video;
+MimeType=video/mp4;video/x-matroska;video/mkv;video/webm;video/x-msvideo;video/avi;video/quicktime;video/x-flv;video/flv;video/x-ms-wmv;video/mpeg;video/mp2t;video/ogg;video/3gpp;video/x-m4v;audio/mpeg;audio/flac;audio/ogg;audio/wav;audio/mp4;audio/webm;

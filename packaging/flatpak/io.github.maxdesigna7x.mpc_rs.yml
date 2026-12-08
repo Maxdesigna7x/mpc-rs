@@ -1,0 +1,62 @@
+app-id: io.github.maxdesigna7x.mpc_rs
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: mpc-rs
+finish-args:
+  - --share=ipc
+  - --socket=x11
+  - --socket=pulseaudio
+  - --device=dri
+  - --filesystem=host:ro
+  - --env=SDL_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR=0
+
+modules:
+  - name: libass
+    config-opts:
+      - --disable-static
+    sources:
+      - type: archive
+        url: https://github.com/libass/libass/releases/download/0.17.3/libass-0.17.3.tar.xz
+        sha256: eae425da50f0015c21f7b3a9c7262a910f0218af469e22e2931462fed3c50959
+
+  - name: libplacebo
+    buildsystem: meson
+    config-opts:
+      - -Dvulkan=disabled
+      - -Dshaderc=disabled
+      - -Ddemos=false
+    sources:
+      - type: git
+        url: https://code.videolan.org/videolan/libplacebo.git
+        tag: v7.349.0
+
+  - name: mpv
+    buildsystem: meson
+    config-opts:
+      - -Dlibmpv=true
+      - -Dcplayer=false
+      - -Dmanpage-build=disabled
+      - -Dlua=disabled
+    sources:
+      - type: archive
+        url: https://github.com/mpv-player/mpv/archive/refs/tags/v0.39.0.tar.gz
+        sha256: 2ca92437affb62c2b559b4419ea4785c70d023590500e8a52e95ea3ab4554683
+
+  - name: mpc-rs
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      build-args:
+        - --share=network
+    build-commands:
+      - cargo build --release
+      - install -Dm755 target/release/mpc-rs /app/bin/mpc-rs
+      - install -Dm644 packaging/mpc-rs.desktop /app/share/applications/io.github.maxdesigna7x.mpc_rs.desktop
+      - sed -i 's|^Exec=.*|Exec=mpc-rs %U|; s|^TryExec=.*|TryExec=mpc-rs|; s|^Icon=.*|Icon=io.github.maxdesigna7x.mpc_rs|' /app/share/applications/io.github.maxdesigna7x.mpc_rs.desktop
+      - install -Dm644 packaging/mpc-rs.svg /app/share/icons/hicolor/scalable/apps/io.github.maxdesigna7x.mpc_rs.svg
+    sources:
+      - type: dir
+        path: ../..

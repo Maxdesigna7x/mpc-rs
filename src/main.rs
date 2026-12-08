@@ -508,7 +508,7 @@ fn main() {
     gl_attr.set_double_buffer(true);
 
     let mut window = video
-        .window("MPC-RS", 1120, 630)
+        .window("MPC-RS", 600, 400)
         .opengl()
         .borderless()
         .resizable()
@@ -517,7 +517,7 @@ fn main() {
         .build()
         .expect("Failed to create SDL2 window");
 
-    let _ = window.set_minimum_size(360, 200);
+    let _ = window.set_minimum_size(220, 200);
 
     let _gl_ctx = window
         .gl_create_context()
@@ -598,6 +598,7 @@ fn main() {
         scale_x: 1.0,
         scale_y: 1.0,
         show_playlist: false,
+        show_overflow_menu: false,
         playlist: Vec::new(),
     };
 
@@ -1083,12 +1084,25 @@ fn main() {
                         initial_aspect_snapped = true;
                         if state.lock_aspect {
                             set_x11_aspect_hint(x11_handles, Some(ar));
-                            let (cw, ch) = window.size();
-                            let th = ((cw as f64) / ar).round().clamp(240.0, 1080.0) as u32;
-                            if (ch as i32 - th as i32).abs() > 4 {
-                                let _ = window.set_size(cw, th);
-                            }
                         }
+                        // Fit video inside 600x600 bounding box preserving aspect ratio, always centered
+                        let max_dim = 600.0_f64;
+                        let (tw, th) = if ar >= 1.0 {
+                            (
+                                max_dim.round() as u32,
+                                (max_dim / ar).round().max(200.0) as u32,
+                            )
+                        } else {
+                            (
+                                (max_dim * ar).round().max(220.0) as u32,
+                                max_dim.round() as u32,
+                            )
+                        };
+                        let _ = window.set_size(tw, th);
+                        window.set_position(
+                            sdl2::video::WindowPos::Centered,
+                            sdl2::video::WindowPos::Centered,
+                        );
                     }
                 }
             }
@@ -1238,6 +1252,9 @@ fn main() {
         }
         if actions.toggle_playlist {
             state.show_playlist = !state.show_playlist;
+        }
+        if actions.toggle_overflow_menu {
+            state.show_overflow_menu = !state.show_overflow_menu;
         }
         if let Some(idx) = actions.play_index {
             if let Some(target) = state.playlist.get(idx).cloned() {
