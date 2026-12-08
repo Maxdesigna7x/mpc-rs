@@ -800,9 +800,22 @@ fn main() {
                         running = false;
                     }
                     Event::Window { win_event, .. } => match win_event {
-                        WindowEvent::Enter => {
-                            cursor_inside = true;
-                            last_mouse_move = Instant::now();
+                        WindowEvent::Enter | WindowEvent::FocusGained | WindowEvent::Moved(_, _) => {
+                            let (gx, gy) = sdl_global_mouse();
+                            let (wx, wy) = window.position();
+                            let (ww, wh) = window.size();
+                            let lx = gx - wx;
+                            let ly = gy - wy;
+                            if lx >= 0 && ly >= 0 && lx < ww as i32 && ly < wh as i32 {
+                                cursor_inside = true;
+                                last_mouse_move = Instant::now();
+                                egui_events.push(egui::Event::PointerMoved(egui::pos2(
+                                    lx as f32, ly as f32,
+                                )));
+                            } else if matches!(win_event, WindowEvent::Enter) {
+                                cursor_inside = true;
+                                last_mouse_move = Instant::now();
+                            }
                         }
                         WindowEvent::Leave => {
                             cursor_inside = false;
@@ -841,7 +854,14 @@ fn main() {
                                 if !state.fullscreen {
                                     if start_x11_wm_move(x11_handles, gx, gy) {
                                         // Native WM now owns the drag smoothly (no edge-freeze!)
+                                        // Release egui's Primary button state immediately since Mutter consumes ButtonRelease
                                         drag_move_start = None;
+                                        egui_events.push(egui::Event::PointerButton {
+                                            pos: egui::pos2(x as f32, y as f32),
+                                            button: egui::PointerButton::Primary,
+                                            pressed: false,
+                                            modifiers: mods,
+                                        });
                                     } else {
                                         drag_move_start = Some((gx0, gy0, wx0, wy0, true));
                                         window.set_position(
@@ -860,6 +880,7 @@ fn main() {
                     Event::MouseButtonDown {
                         mouse_btn, x, y, ..
                     } => {
+                        cursor_inside = true;
                         last_mouse_move = Instant::now();
                         if mouse_btn == MouseButton::Left {
                             egui_events.push(egui::Event::PointerButton {
