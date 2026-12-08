@@ -128,18 +128,17 @@ impl MpvPlayer {
         self.set_option("demuxer-max-back-bytes", "128MiB");
         self.set_option("demuxer-readahead-secs", "20");
 
-        // Ultra-snappy audio resume on seek & loop (20ms buffer + no initial sync stall)
-        self.set_option("audio-buffer", "0.02");
+        // Stable low-latency audio under concurrent PipeWire/GStreamer streams (avoids mpv 0.37 ao_pipewire stall)
+        self.set_option("ao", "pulse,pipewire,alsa");
+        self.set_option("audio-buffer", "0.08");
+        self.set_option("audio-fallback-to-null", "yes");
         self.set_option("gapless-audio", "yes");
-        self.set_option("audio-stream-silence", "yes");
         self.set_option("initial-audio-sync", "no");
 
-        // Fast keyframe seeking & minimum decoder frame-queue latency
+        // Fast seeking & decode without deadlock-prone latency hacks
         self.set_option("hr-seek", "no");
         self.set_option("hr-seek-framedrop", "yes");
         self.set_option("vd-lavc-fast", "yes");
-        self.set_option("vd-lavc-dr", "yes");
-        self.set_option("video-latency-hacks", "yes");
     }
 
     pub fn new() -> Result<Self, String> {
@@ -148,6 +147,10 @@ impl MpvPlayer {
 
     pub fn new_headless() -> Result<Self, String> {
         Self::new_with_vo("null", true)
+    }
+
+    pub fn new_headless_real_audio() -> Result<Self, String> {
+        Self::new_with_vo("null", false)
     }
 
     fn new_with_vo(vo: &str, silent_audio: bool) -> Result<Self, String> {

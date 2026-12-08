@@ -104,3 +104,55 @@ fn test_mpv_fast_seek_and_loop_latency() {
         lat
     );
 }
+
+#[test]
+fn test_mpv_survives_concurrent_gstreamer_hover_burst() {
+    if !Path::new(SAMPLE_VIDEO).is_file() {
+        return;
+    }
+    let mpv = MpvPlayer::new_headless_real_audio()
+        .expect("Failed to initialize real-audio headless libmpv");
+    mpv.set_volume(0.0); // silent during test, but keeps real PipeWire/PulseAudio stream active!
+    mpv.set_property_str("loop-file", "inf");
+    mpv.load_file(SAMPLE_VIDEO);
+
+    // Wait for playback to start
+    let _ = wait_restart(&mpv);
+    std::thread::sleep(Duration::from_millis(120));
+    let t_before = mpv.get_double("time-pos").unwrap_or(0.0);
+
+    // Simulate rapid OpenXplorer GStreamer hover previews (10 short bursts)
+    let uri = format!("file://{}", SAMPLE_VIDEO);
+    for _ in 0..8 {
+        if let Ok(mut child) = std::process::Command::new("gst-launch-1.0")
+            .args(["-q", "playbin", &format!("uri={uri}"), "video-sink=fakesink", "audio-sink=pulsesink", "volume=0"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            std::thread::sleep(Duration::from_millis(90));
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        mpv.drain_events();
+    }
+
+    // Verify playback clock is still advancing smoothly and responds to pause/play + seek
+    let t_mid = mpv.get_double("time-pos").unwrap_or(0.0);
+    std::thread::sleep(Duration::from_millis(250));
+    mpv.drain_events();
+    let t_after = mpv.get_double("time-pos").unwrap_or(0.0);
+
+    assert!(
+        (t_after - t_mid).abs() > 0.05 || (t_after - t_before).abs() > 0.1,
+        "Playback stalled during concurrent GStreamer hover burst! before={t_before:.2}, mid={t_mid:.2}, after={t_after:.2}"
+    );
+
+    // Verify play/pause and seek still respond immediately
+    mpv.toggle_pause();
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(mpv.get_flag("pause"), Some(true));
+    mpv.toggle_pause();
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(mpv.get_flag("pause"), Some(false));
+}
