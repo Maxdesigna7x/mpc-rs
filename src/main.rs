@@ -434,6 +434,52 @@ fn start_x11_wm_move(
         // SubstructureRedirectMask (1 << 20) | SubstructureNotifyMask (1 << 19)
         let mask: libc::c_long = (1 << 20) | (1 << 19);
         XSendEvent(dpy, root, 0, mask, &mut ev as *mut _ as *mut libc::c_void);
+
+        // Notify our own SDL2 window of a synthetic ButtonRelease(1) so SDL2's internal
+        // mouse->buttonstate does not stay stuck at PRESSED when Mutter consumes the real release.
+        #[repr(C)]
+        struct XButtonEventRaw {
+            type_: libc::c_int,
+            serial: libc::c_ulong,
+            send_event: libc::c_int,
+            display: *mut libc::c_void,
+            window: libc::c_ulong,
+            root: libc::c_ulong,
+            subwindow: libc::c_ulong,
+            time: libc::c_ulong,
+            x: libc::c_int,
+            y: libc::c_int,
+            x_root: libc::c_int,
+            y_root: libc::c_int,
+            state: libc::c_uint,
+            button: libc::c_uint,
+            same_screen: libc::c_int,
+        }
+        #[repr(C)]
+        union XBtnBuf {
+            btn: std::mem::ManuallyDrop<XButtonEventRaw>,
+            pad: [libc::c_long; 24],
+        }
+        let mut rel = XBtnBuf { pad: [0; 24] };
+        rel.btn = std::mem::ManuallyDrop::new(XButtonEventRaw {
+            type_: 5, // ButtonRelease
+            serial: 0,
+            send_event: 1,
+            display: dpy,
+            window: win,
+            root,
+            subwindow: 0,
+            time: 0,
+            x: 0,
+            y: 0,
+            x_root: gx,
+            y_root: gy,
+            state: 1 << 8, // Button1Mask
+            button: 1,     // Button1
+            same_screen: 1,
+        });
+        // ButtonReleaseMask = 1 << 3
+        XSendEvent(dpy, win, 0, 1 << 3, &mut rel as *mut _ as *mut libc::c_void);
         XFlush(dpy);
         true
     }
@@ -773,6 +819,7 @@ fn main() {
 
     let mut event_pump = sdl.event_pump().expect("Failed to get SDL2 event pump");
     let start_time = Instant::now();
+    let debug_events = std::env::var_os("MPC_DEBUG_EVENTS").is_some();
     let mut egui_events: Vec<egui::Event> = Vec::new();
     let mut running = true;
 
@@ -794,6 +841,20 @@ fn main() {
             }
 
             for ev in batch {
+                if debug_events {
+                    match &ev {
+                        Event::MouseButtonDown { mouse_btn, x, y, .. } => {
+                            eprintln!("[MPC_E2E] DOWN {:?} ({x},{y}) over_ctrl={pointer_over_controls}", mouse_btn);
+                        }
+                        Event::MouseButtonUp { mouse_btn, x, y, .. } => {
+                            eprintln!("[MPC_E2E] UP {:?} ({x},{y}) drag_start={:?}", mouse_btn, drag_move_start.is_some());
+                        }
+                        Event::Window { win_event, .. } => {
+                            eprintln!("[MPC_E2E] WIN {:?}", win_event);
+                        }
+                        _ => {}
+                    }
+                }
                 let mods = sdl_modifiers(sdl.keyboard().mod_state());
                 match ev {
                     Event::Quit { .. } => {
@@ -1259,6 +1320,9 @@ fn main() {
             if clicked_at.elapsed() >= Duration::from_millis(145) {
                 pending_single_click = None;
                 if state.has_file && !state.is_image {
+                    if debug_events {
+                        eprintln!("[MPC_E2E] TOGGLE_PAUSE");
+                    }
                     mpv.toggle_pause();
                 }
             }
