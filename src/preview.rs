@@ -28,10 +28,12 @@ struct PreviewResult {
 
 pub struct PreviewManager {
     tx: Sender<PreviewRequest>,
+    prewarm_tx: Sender<(String, f64, f64, f64)>,
     rx: Receiver<PreviewResult>,
     cache: HashMap<(String, i64), PreviewImage>,
     pending_key: Option<(String, i64)>,
     current_path: String,
+    prewarmed_path: String,
     texture: Option<egui::TextureHandle>,
     texture_key: Option<(String, i64)>,
     wakeup: Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>,
@@ -40,11 +42,15 @@ pub struct PreviewManager {
 impl PreviewManager {
     pub fn new(on_ready: impl Fn() + Send + Sync + 'static) -> Self {
         let (req_tx, req_rx) = mpsc::channel::<PreviewRequest>();
+        let (prewarm_tx, prewarm_rx) = mpsc::channel::<(String, f64, f64, f64)>();
         let (res_tx, res_rx) = mpsc::channel::<PreviewResult>();
+        let prewarm_res_tx = res_tx.clone();
         let wakeup: Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>> =
             Arc::new(Mutex::new(Some(Box::new(on_ready))));
         let wakeup_clone = Arc::clone(&wakeup);
+        let wakeup_prewarm = Arc::clone(&wakeup);
 
+        // Interactive single-frame hover worker
         thread::spawn(move || {
             while let Ok(mut req) = req_rx.recv() {
                 // Coalesce: always skip stale queued hover requests and decode only the latest
@@ -65,12 +71,45 @@ impl PreviewManager {
             }
         });
 
+        // Background single-pass batch pre-warmer (16 keyframes in one ffmpeg invocation)
+        thread::spawn(move || {
+            while let Ok(mut job) = prewarm_rx.recv() {
+                while let Ok(newer) = prewarm_rx.try_recv() {
+                    job = newer;
+                }
+                let (path, duration, step, aspect) = job;
+                let frames = decode_preview_strip(&path, duration, aspect, 16);
+                let mut sent_any = false;
+                for (t, image) in frames {
+                    let bucket = (t / step).round() as i64;
+                    if prewarm_res_tx
+                        .send(PreviewResult {
+                            key: (path.clone(), bucket),
+                            image,
+                        })
+                        .is_ok()
+                    {
+                        sent_any = true;
+                    }
+                }
+                if sent_any {
+                    if let Ok(guard) = wakeup_prewarm.lock() {
+                        if let Some(cb) = guard.as_ref() {
+                            cb();
+                        }
+                    }
+                }
+            }
+        });
+
         Self {
             tx: req_tx,
+            prewarm_tx,
             rx: res_rx,
             cache: HashMap::new(),
             pending_key: None,
             current_path: String::new(),
+            prewarmed_path: String::new(),
             texture: None,
             texture_key: None,
             wakeup,
@@ -80,6 +119,7 @@ impl PreviewManager {
     pub fn set_file(&mut self, path: &str) {
         if self.current_path != path {
             self.current_path = path.to_string();
+            self.prewarmed_path.clear();
             self.cache.clear();
             self.pending_key = None;
             self.texture = None;
@@ -97,6 +137,21 @@ impl PreviewManager {
             }
             self.cache.insert(res.key, res.image);
         }
+    }
+
+    pub fn prewarm(&mut self, duration: f64, aspect: f64) {
+        if self.current_path.is_empty() || duration <= 2.0 || self.prewarmed_path == self.current_path {
+            return;
+        }
+        self.prewarmed_path = self.current_path.clone();
+        let path = self.current_path.clone();
+        let step = (duration / 120.0).clamp(0.5, 5.0);
+        let safe_aspect = if aspect > 0.15 && aspect < 6.0 {
+            aspect
+        } else {
+            16.0 / 9.0
+        };
+        let _ = self.prewarm_tx.send((path, duration, step, safe_aspect));
     }
 
     /// Returns the GPU texture for the hovered timestamp (quantized into buckets),
@@ -147,7 +202,7 @@ impl PreviewManager {
             });
         }
 
-        // Show the most recent texture while the new bucket decodes (~20ms) so it never flickers
+        // Show the most recent texture while the new bucket decodes so it never flickers
         self.texture.as_ref()
     }
 }
@@ -158,6 +213,71 @@ impl Drop for PreviewManager {
             *guard = None;
         }
     }
+}
+
+/// Decodes up to `max_frames` evenly-spaced preview thumbnails in ONE single ffmpeg pass.
+pub fn decode_preview_strip(
+    path: &str,
+    duration: f64,
+    aspect: f64,
+    max_frames: usize,
+) -> Vec<(f64, PreviewImage)> {
+    let (w, h) = crate::layout::compute_preview_dimensions(aspect, MAX_PREVIEW_DIM);
+    let frame_bytes = w * h * 4;
+    if frame_bytes == 0 || duration <= 0.5 || max_frames == 0 {
+        return Vec::new();
+    }
+    let interval = (duration / max_frames as f64).max(0.5);
+    let vf = format!("fps=1/{interval:.3},scale={w}:{h}");
+
+    let Ok(output) = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-skip_frame",
+            "nokey",
+            "-i",
+            path,
+            "-an",
+            "-sn",
+            "-vf",
+            &vf,
+            "-frames:v",
+            &max_frames.to_string(),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .output()
+    else {
+        return Vec::new();
+    };
+
+    if !output.status.success() {
+        return Vec::new();
+    }
+
+    let count = output.stdout.len() / frame_bytes;
+    let mut frames = Vec::with_capacity(count);
+    for i in 0..count {
+        let start = i * frame_bytes;
+        let end = start + frame_bytes;
+        frames.push((
+            i as f64 * interval,
+            PreviewImage {
+                width: w,
+                height: h,
+                rgba: output.stdout[start..end].to_vec(),
+            },
+        ));
+    }
+    frames
 }
 
 pub fn decode_preview_frame(path: &str, time_secs: f64, aspect: f64) -> Option<PreviewImage> {

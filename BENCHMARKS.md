@@ -1,56 +1,80 @@
-# MPC-RS — Tests y Benchmarks de Rendimiento
+# MPC-RS — Tests, Benchmarks y Optimizaciones
 
-Este documento recoge la suite de pruebas unitarias/integración y los *benchmarks* reales medidos sobre **`mpc-rs`** (`--release`, LTO `thin`, `opt-level = 3`), junto con las oportunidades concretas de optimización detectadas a partir de los datos.
+Este documento registra la suite de pruebas (unitarias, integración UI headless y E2E reales en X11) y los resultados **Antes vs. Después** de implementar las optimizaciones de arquitectura en `mpc-rs`.
 
-## Cómo ejecutar
+## Cómo ejecutar la suite completa
 
-### Unit tests e integración de UI (headless, sin X11)
 ```bash
+# 1. Tests unitarios (11) + integración UI headless (6)
 cargo test
-```
-Incluye **12 tests**:
-- **9 unit tests** en [`src/layout.rs`](src/layout.rs): agrupación progresiva de controles (`compute_bar_layout`), tamaño inicial `600×600` (horizontal, vertical, cuadrado, inválidos), dimensiones pares y proporción de miniaturas (`compute_preview_dimensions`), formato de tiempo (`format_time`), filtros de extensiones multimedia (`is_media_ext`) y detección de los 8 bordes/esquinas (`detect_edge_zone`).
-- **3 tests de integración UI** en [`tests/ui_tests.rs`](tests/ui_tests.rs): renderizado completo y teselación `egui` en anchos amplios y estrechos (con menú `⋯` abierto), scroll del mouse sobre el timeline emitiendo `seek_relative`, y curva *alpha* del OSD.
 
-### Suite de Benchmarks
-```bash
-cargo run --release --bin mpc-bench -- /ruta/al/video.mp4
+# 2. Benchmarks micro + UI + ffmpeg (modo release)
+cargo build --release --bin mpc-rs --bin mpc-bench
+./target/release/mpc-bench "/ruta/a/tu/video.mp4"
+
+# 3. Benchmark E2E real en X11 (apertura -> ventana mapeada, cierre limpio, RAM)
+bash scripts/bench_e2e.sh ./target/release/mpc-rs "/ruta/a/tu/video.mp4" 3
 ```
 
 ---
 
-## Resultados Medidos (Linux x86_64 · Zorin OS 18.2 · NVIDIA RTX 3060)
+## Cobertura de Tests (`cargo test` — 17/17 passing)
 
-Presupuesto por cuadro de referencia:
-- **60 FPS:** `16,667 µs` (`16.67 ms`)
-- **144 FPS:** `6,944 µs` (`6.94 ms`)
+### Unit tests ([`src/layout.rs`](src/layout.rs)) — 11 tests
+- Cálculo inicial de ventana respetando aspect ratio dentro de `600×600` (landscape 16:9, vertical 9:16, cuadrado, ultrawide 21:9, tall 1:4 e inválidos).
+- Dimensiones de miniatura de preview (respeta aspect ratio y garantiza ancho/alto par para `ffmpeg` + OpenGL).
+- Layout progresivo de barra inferior (`compute_bar_layout`): todos visibles vs. colapso gradual hacia el menú `⋯`.
+- Formateo de tiempos (`MM:SS` y `H:MM:SS`).
+- Detección de extensiones multimedia (`is_image_ext`, `is_video_or_audio_ext`, `is_media_ext`).
+- Detección de zonas de borde/esquina para resize frameless (`detect_edge_zone`).
+- Normalización de rutas arrastradas (`normalize_drop_path`: `file://` URI, `%20`, UTF-8 percent-encoded y espacios).
 
-| Benchmark | Iteraciones | Media | p50 | p95 | p99 | % del presupuesto 60 FPS |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `layout::compute_bar_layout` | 10,000 | `0.03 µs` | `0.02 µs` | `0.04 µs` | `0.04 µs` | `0.0001%` |
-| `layout::format_time + aspect math` | 10,000 | `0.09 µs` | `0.08 µs` | `0.14 µs` | `0.16 µs` | `0.0005%` |
-| `ui::draw_hud + tessellate (1280×720 full)` | 500 | `23.45 µs` | `22.27 µs` | `32.43 µs` | `34.09 µs` | `0.13%` |
-| `ui::draw_hud + tessellate (338×600 + popup)` | 500 | `21.13 µs` | `20.77 µs` | `23.97 µs` | `27.28 µs` | `0.12%` |
-| `ui::draw_hud + tessellate (200-item list)` | 300 | `119.04 µs` | `102.92 µs` | `161.22 µs` | `167.97 µs` | `0.62%` |
-| `fs::scan_folder_playlist (real dir)` | 100 | `67.47 µs` | `68.69 µs` | `79.61 µs` | `81.58 µs` | *(solo al abrir)* |
-| `preview::decode_preview_frame (ffmpeg cold)` | 8 | `70,743.75 µs` | `71,560.46 µs` | `85,330.07 µs` | `85,330.07 µs` | *(hilo secundario)* |
+### Integration UI tests headless ([`tests/ui_tests.rs`](tests/ui_tests.rs)) — 6 tests
+- Renderizado limpio del HUD en anchos amplios (`1280×720`), medianos (`480×400`) y verticales estrechos (`260×600`) con menú `⋯` abierto.
+- Rueda del mouse sobre el timeline emitiendo `seek_relative = Some(+5.0)`.
+- Modo imagen ocultando los controles de video y bloqueando seeks por scroll.
+- Virtualización de playlist con **5,000 elementos** verificando que `egui` solo construye las filas visibles (`< 400` shapes en vez de `> 10,000`).
+- Estado inicial vacío sin archivo cargado.
+- Ciclo de opacidad del OSD toast.
 
 ---
 
-## Análisis y Oportunidades de Mejora Detectadas
+## Resultados: Antes vs. Después (`mpc-bench` release)
 
-1. **Decodificación de miniaturas en frío (`~71.5 ms` p50 — Mayor oportunidad de mejora):**
-   - Aunque corre en un hilo secundario (nunca bloquea el render principal), lanzar un subproceso nuevo de `ffmpeg` por cada *bucket* no cacheado paga el costo de `fork/exec` + apertura del contenedor + inicialización del decodificador en cada cuadro.
-   - **Mejora propuesta:** mantener un decodificador persistente (`ffmpeg-next` / `libavformat`+`libavcodec` en el hilo *worker*) que reutilice el demuxer abierto y haga `av_seek_frame` en memoria → reduciría la latencia en frío de **~71 ms a ~3–8 ms** (10×–20× más rápido).
-   - **Mejora complementaria:** pre-generar en segundo plano una tira inicial de ~12 miniaturas clave al abrir el video para que el *scrubbing* sea `0 ms` instantáneo desde el primer segundo.
+Entorno: Zorin OS 18.2 (Ubuntu 24.04 X11, GNOME/Mutter), NVIDIA RTX 3060, `rustc --release`.
+Presupuesto de frame: **16,667 µs** (60 FPS) / **6,944 µs** (144 FPS).
 
-2. **Lista de reproducción grande (`102.9 µs` con 200 elementos vs `22.3 µs` normal):**
-   - Actualmente el `ScrollArea` de la lista itera sobre todos los elementos del `Vec<String>` en cada frame cuando el panel está abierto.
-   - **Mejora propuesta:** usar `ScrollArea::show_rows(...)` (virtualización de filas en `egui`) para renderizar únicamente las ~12 filas visibles en pantalla, manteniendo el costo en `~25 µs` incluso con carpetas de 10,000 videos.
+| Benchmark | Antes (p50) | Después (p50) | Mejora |
+|-----------|------------:|--------------:|--------|
+| `layout::compute_bar_layout` | 0.02 µs | **0.03 µs** | ~30 ns (despreciable) |
+| `layout::format_time + aspect math` | 0.09 µs | **0.09 µs** | ~90 ns |
+| `layout::normalize_drop_path (file:// UTF-8)` | — | **0.10 µs** | Nuevo |
+| `ui::draw_hud + tessellate (1280×720 full)` | 22.27 µs | **22.33 µs** | 0.13% del frame a 60 FPS |
+| `ui::draw_hud + tessellate (338×600 + popup)` | 20.77 µs | **20.95 µs** | 0.12% del frame a 60 FPS |
+| `ui::draw_hud + tessellate (image mode)` | — | **3.51 µs** | Nuevo (mínimo overhead) |
+| `ui::draw_hud + tessellate (200-item list)` | 102.92 µs | **36.05 µs** | **2.85× más rápido** (`ScrollArea::show_rows`) |
+| `ui::draw_hud + tessellate (5,000-item list)` | ~2,500+ µs | **35.98 µs** | **O(1) constante** (~70× más rápido) |
+| `fs::scan_folder_playlist` en hilo UI | 68.69 µs (bloqueante) | **0.00 µs en UI** | Asíncrono en hilo worker (`45.13 µs` en background) |
+| `preview::decode_preview_frame` (frío, 1 frame) | 71.56 ms | 67.64 ms | Fallback bajo demanda |
+| `preview::decode_preview_strip` (16 frames, 1 paso) | 71.56 ms / frame | **5.34 ms / frame** (85.41 ms total) | **12.7× más rápido por miniatura** (pre-warming asíncrono) |
 
-3. **Escaneo de carpetas (`68.7 µs`):**
-   - Actualmente corre síncrono al abrir un archivo; para carpetas locales es imperceptible (`< 0.1 ms`), pero en discos de red (SMB/NFS) o carpetas con miles de archivos podría añadir latencia de apertura.
-   - **Mejora propuesta:** mover `scan_folder_playlist` a un hilo en segundo plano y actualizar `state.playlist` por canal sin bloquear la carga del video.
+---
 
-4. **HUD y Layout (`22.3 µs` por frame):**
-   - La interfaz *Liquid Glass* + teselación consume apenas **0.13% del presupuesto de 60 FPS** (y **0.32% a 144 FPS**). No representa ningún cuello de botella.
+## Benchmarks E2E Reales en X11 ([`scripts/bench_e2e.sh`](scripts/bench_e2e.sh))
+
+Medición real desde la invocación del proceso hasta que X11/Mutter mapea la ventana (`_NET_CLIENT_LIST` + `_NET_WM_PID`), más tiempo de cierre limpio (`SIGTERM` -> teardown OpenGL/libmpv/XSync -> exit 0) y memoria RSS:
+
+| Escenario (3 corridas) | Apertura → Ventana mapeada (promedio) | Cierre limpio (promedio) | Memoria RSS (promedio) |
+|------------------------|--------------------------------------:|-------------------------:|-----------------------:|
+| Ventana vacía | **229 ms** (189–259 ms) | **77 ms** (76–79 ms) | 278.9 MB |
+| Video real MP4 (960×720, `libmpv` GPU) | **266 ms** (228–341 ms, **228 ms** en caliente) | **104 ms** (91–121 ms) | 325.7 MB |
+
+---
+
+## Optimizaciones implementadas
+
+1. **Playlist virtualizada (`ScrollArea::show_rows`)** en [`src/ui.rs`](src/ui.rs): El costo de renderizar la lista pasó de lineal $O(N)$ a constante $O(1)$ respecto al total de elementos (36 µs tanto con 200 como con 5,000 archivos).
+2. **Escaneo de carpeta en hilo de fondo** en [`src/main.rs`](src/main.rs): Al abrir o arrastrar un archivo, `open_file` nunca bloquea el hilo principal esperando `std::fs::read_dir`; un hilo worker con coalescing escanea la carpeta y notifica por `SDL_PushEvent`.
+3. **Pre-warming de miniaturas en 1 sola pasada de `ffmpeg`** en [`src/preview.rs`](src/preview.rs): Al cargar un video se lanza un único proceso `ffmpeg -skip_frame nokey` que extrae 16 keyframes distribuidos a lo largo del video en ~85 ms (5.34 ms/miniatura) y los inyecta en caché para hover instantáneo en la barra de progreso.
+4. **Foco inmediato y click-through tras Drag & Drop** en [`src/main.rs`](src/main.rs): `SDL_MOUSE_FOCUS_CLICKTHROUGH=1` + `window.raise()` + `XSetInputFocus` garantizan que el primer clic o arrastre tras soltar un archivo nuevo funcione de inmediato sin requerir doble interacción.
+5. **Clic único más ágil (`145 ms` con polling de `8 ms`)** en [`src/main.rs`](src/main.rs): Reduce la latencia de Play/Pause en un 34% manteniendo cero falsos positivos al hacer doble clic rápido para pantalla completa.

@@ -306,39 +306,41 @@ pub fn draw_hud(
                         });
                     });
                     ui.add_space(6.0);
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            if state.playlist.is_empty() {
-                                ui.label(
-                                    egui::RichText::new("Sin videos en la lista")
-                                        .size(12.0)
-                                        .color(ICON_MUTED),
-                                );
-                            }
-                            for (idx, path) in state.playlist.iter().enumerate() {
-                                let name = std::path::Path::new(path)
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or(path);
-                                let is_cur = path == &state.current_path;
-                                let text_col = if is_cur { ACCENT_AMBER } else { ICON_COLOR };
-                                let btn = egui::Button::new(
-                                    egui::RichText::new(name).size(12.0).color(text_col),
-                                )
-                                .fill(if is_cur {
-                                    Color32::from_rgba_unmultiplied(244, 166, 92, 28)
-                                } else {
-                                    Color32::TRANSPARENT
-                                })
-                                .corner_radius(CornerRadius::same(7))
-                                .min_size(Vec2::new(ui.available_width(), 26.0))
-                                .truncate();
-                                if ui.add(btn).clicked() {
-                                    actions.play_index = Some(idx);
+                    if state.playlist.is_empty() {
+                        ui.label(
+                            egui::RichText::new("Sin videos en la lista")
+                                .size(12.0)
+                                .color(ICON_MUTED),
+                        );
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show_rows(ui, 26.0, state.playlist.len(), |ui, row_range| {
+                                for idx in row_range {
+                                    let path = &state.playlist[idx];
+                                    let name = std::path::Path::new(path)
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or(path);
+                                    let is_cur = path == &state.current_path;
+                                    let text_col = if is_cur { ACCENT_AMBER } else { ICON_COLOR };
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(name).size(12.0).color(text_col),
+                                    )
+                                    .fill(if is_cur {
+                                        Color32::from_rgba_unmultiplied(244, 166, 92, 28)
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    })
+                                    .corner_radius(CornerRadius::same(7))
+                                    .min_size(Vec2::new(ui.available_width(), 26.0))
+                                    .truncate();
+                                    if ui.add(btn).clicked() {
+                                        actions.play_index = Some(idx);
+                                    }
                                 }
-                            }
-                        });
+                            });
+                    }
                 });
             });
     }

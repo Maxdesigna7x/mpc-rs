@@ -179,6 +179,31 @@ pub fn is_media_ext(path: &Path) -> bool {
     is_video_or_audio_ext(path) || is_image_ext(path)
 }
 
+pub fn normalize_drop_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        let mut bytes = Vec::with_capacity(rest.len());
+        let b = rest.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%' && i + 2 < b.len() {
+                if let Ok(hex_str) = std::str::from_utf8(&b[i + 1..i + 3]) {
+                    if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                        bytes.push(val);
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+            bytes.push(b[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EdgeZone {
     None,
@@ -317,5 +342,35 @@ mod tests {
         assert_eq!(detect_edge_zone(2, 395, 600, 400, 10), EdgeZone::BottomLeft);
         assert_eq!(detect_edge_zone(595, 395, 600, 400, 10), EdgeZone::BottomRight);
         assert_eq!(detect_edge_zone(300, 200, 600, 400, 10), EdgeZone::None);
+    }
+
+    #[test]
+    fn test_normalize_drop_path_file_uri_and_utf8() {
+        assert_eq!(
+            normalize_drop_path("file:///home/randy/My%20Videos/clip%20%231.mp4\n"),
+            "/home/randy/My Videos/clip #1.mp4"
+        );
+        // UTF-8 percent-encoded Spanish characters (ó = %C3%B3)
+        assert_eq!(
+            normalize_drop_path("file:///home/randy/v%C3%ADdeo.mp4"),
+            "/home/randy/vídeo.mp4"
+        );
+        assert_eq!(
+            normalize_drop_path("  /home/randy/plain.mkv  "),
+            "/home/randy/plain.mkv"
+        );
+    }
+
+    #[test]
+    fn test_ultrawide_and_tall_window_bounds() {
+        // 21:9 ultrawide respects min_h = 200
+        let (w, h) = compute_initial_window_size(21.0 / 9.0, 600.0, 220, 200);
+        assert_eq!(w, 600);
+        assert!(h >= 200 && h <= 600);
+
+        // Extremely tall 1:4 respects min_w = 220
+        let (tw, th) = compute_initial_window_size(0.25, 600.0, 220, 200);
+        assert_eq!(th, 600);
+        assert_eq!(tw, 220);
     }
 }

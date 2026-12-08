@@ -3,9 +3,9 @@ use std::time::{Duration, Instant};
 
 use mpc_rs::layout::{
     compute_bar_layout, compute_initial_window_size, compute_preview_dimensions, detect_edge_zone,
-    format_time, is_media_ext,
+    format_time, is_media_ext, normalize_drop_path,
 };
-use mpc_rs::preview::{decode_preview_frame, PreviewManager};
+use mpc_rs::preview::{decode_preview_frame, decode_preview_strip, PreviewManager};
 use mpc_rs::ui::{draw_hud, OsdKind, OsdToast, PlaybackState};
 
 struct Stats {
@@ -171,6 +171,56 @@ fn main() {
         }));
     }
 
+    // 5b. Full egui HUD pass + tessellation (5,000-item virtualized playlist!)
+    {
+        let ctx = egui::Context::default();
+        let mut preview = PreviewManager::new(|| {});
+        let state = make_state(5_000, true, false);
+        let mut scrubbing = false;
+        print_stats(&measure("ui::draw_hud + tessellate (5000-item list)", 20, 300, || {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |c| {
+                black_box(draw_hud(c, &state, &mut preview, true, true, None, &mut scrubbing));
+            });
+            black_box(ctx.tessellate(out.shapes, 1.0));
+        }));
+    }
+
+    // 5c. Image mode HUD pass (minimalist, video bar hidden)
+    {
+        let ctx = egui::Context::default();
+        let mut preview = PreviewManager::new(|| {});
+        let mut state = make_state(50, false, false);
+        state.is_image = true;
+        let mut scrubbing = false;
+        print_stats(&measure("ui::draw_hud + tessellate (image mode)", 20, 500, || {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |c| {
+                black_box(draw_hud(c, &state, &mut preview, true, true, None, &mut scrubbing));
+            });
+            black_box(ctx.tessellate(out.shapes, 1.0));
+        }));
+    }
+
+    // 5d. Drag-and-drop file:// URI normalization
+    print_stats(&measure("layout::normalize_drop_path (file:// UTF-8)", 500, 10_000, || {
+        black_box(normalize_drop_path(black_box(
+            "file:///home/randy/Descargas/v%C3%ADdeos/My%20Clip%20%231.mp4\n",
+        )));
+    }));
+
     // 6. Real folder playlist scan (if ~/Descargas/videos exists)
     let videos_dir = std::path::PathBuf::from(
         std::env::var("HOME").unwrap_or_else(|_| "/home/randy".into()),
@@ -191,13 +241,28 @@ fn main() {
         }));
     }
 
-    // 7. Real ffmpeg preview frame decode (cold keyframe seek)
+    // 7. Real ffmpeg preview frame decode (cold single-frame vs single-pass 16-frame strip)
     if let Some(video_path) = video_arg {
         let mut ts = 1.0_f64;
         print_stats(&measure("preview::decode_preview_frame (ffmpeg cold)", 1, 8, || {
             black_box(decode_preview_frame(&video_path, ts, 4.0 / 3.0));
             ts += 2.0;
         }));
+
+        let mut last_count = 0usize;
+        let strip_stats = measure("preview::decode_preview_strip (16f batch)", 1, 5, || {
+            let frames = decode_preview_strip(&video_path, 27.0, 4.0 / 3.0, 16);
+            last_count = frames.len();
+            black_box(frames);
+        });
+        print_stats(&strip_stats);
+        if last_count > 0 {
+            println!(
+                "  -> Batch strip decoded {last_count} frames in {:.2} ms p50 ({:.2} ms/frame amortized!)",
+                strip_stats.p50_us / 1000.0,
+                (strip_stats.p50_us / 1000.0) / last_count as f64
+            );
+        }
     }
 
     // 8. Frame budget summary (60 FPS = 16,667 us, 144 FPS = 6,944 us)

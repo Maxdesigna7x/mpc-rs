@@ -112,3 +112,99 @@ fn test_osd_toast_alpha_starts_opaque() {
     });
     assert!((toast.alpha() - 1.0).abs() < 1e-3);
 }
+
+#[test]
+fn test_image_mode_hides_video_bottom_bar() {
+    let ctx = egui::Context::default();
+    let mut preview = PreviewManager::new(|| {});
+    let mut state = sample_state(5);
+    state.is_image = true;
+    state.current_path = "/tmp/photo_000.png".into();
+    let mut is_scrubbing = false;
+
+    let hover_pos = egui::pos2(400.0, 530.0);
+    let mut over_controls = true;
+    let mut seek_emitted = None;
+
+    for _ in 0..3 {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            events: vec![
+                egui::Event::PointerMoved(hover_pos),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, 1.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |c| {
+            let actions = draw_hud(c, &state, &mut preview, true, true, None, &mut is_scrubbing);
+            over_controls = actions.pointer_over_controls;
+            seek_emitted = actions.seek_relative;
+        });
+    }
+    assert!(!over_controls, "Image mode must hide bottom video controls");
+    assert_eq!(seek_emitted, None, "Image mode must not emit timeline seeks");
+}
+
+#[test]
+fn test_virtualized_5000_item_playlist_renders_bounded_primitives() {
+    let ctx = egui::Context::default();
+    let mut preview = PreviewManager::new(|| {});
+    let mut state = sample_state(5_000);
+    state.show_playlist = true;
+    let mut is_scrubbing = false;
+
+    let mut shape_count = 0;
+    let mut prim_count = 0;
+    for _ in 0..2 {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |c| {
+            let _ = draw_hud(c, &state, &mut preview, true, true, None, &mut is_scrubbing);
+        });
+        shape_count = out.shapes.len();
+        prim_count = ctx.tessellate(out.shapes, 1.0).len();
+    }
+    // Virtualized ScrollArea::show_rows only builds ~20 visible rows instead of 5,000!
+    assert!(prim_count > 0, "Expected at least 1 draw primitive");
+    assert!(
+        shape_count > 10 && shape_count < 400,
+        "Expected virtualized shape count for 5,000-item list, got {shape_count}"
+    );
+}
+
+#[test]
+fn test_empty_state_renders_cleanly() {
+    let ctx = egui::Context::default();
+    let mut preview = PreviewManager::new(|| {});
+    let mut state = sample_state(0);
+    state.has_file = false;
+    let mut is_scrubbing = false;
+
+    let mut prim_count = 0;
+    for _ in 0..2 {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(600.0, 400.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |c| {
+            let _ = draw_hud(c, &state, &mut preview, true, true, None, &mut is_scrubbing);
+        });
+        prim_count = ctx.tessellate(out.shapes, 1.0).len();
+    }
+    assert!(prim_count > 0);
+}

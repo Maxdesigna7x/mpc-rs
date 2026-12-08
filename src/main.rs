@@ -10,7 +10,9 @@ use sdl2::mouse::{Cursor, MouseButton, SystemCursor};
 use sdl2::sys;
 use sdl2::video::{FullscreenType, GLProfile, SwapInterval};
 
-use mpc_rs::layout::{compute_initial_window_size, is_image_ext, is_video_or_audio_ext};
+use mpc_rs::layout::{
+    compute_initial_window_size, is_image_ext, is_video_or_audio_ext, normalize_drop_path,
+};
 use mpc_rs::mpv_ffi::MpvPlayer;
 use mpc_rs::preview::PreviewManager;
 use mpc_rs::ui::{self, draw_hud, OsdKind, OsdToast, PlaybackState};
@@ -103,6 +105,12 @@ extern "C" {
         w: libc::c_ulong,
         protocols: *mut libc::c_ulong,
         count: libc::c_int,
+    ) -> libc::c_int;
+    fn XSetInputFocus(
+        display: *mut libc::c_void,
+        focus: libc::c_ulong,
+        revert_to: libc::c_int,
+        time: libc::c_ulong,
     ) -> libc::c_int;
     fn XFree(data: *mut libc::c_void) -> libc::c_int;
     fn XFlush(display: *mut libc::c_void) -> libc::c_int;
@@ -362,29 +370,13 @@ fn push_sdl_wakeup(user_event_type: u32) {
     }
 }
 
-fn normalize_drop_path(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("file://") {
-        // Simple percent-decoding for spaces and UTF-8 bytes
-        let mut bytes = Vec::with_capacity(rest.len());
-        let b = rest.as_bytes();
-        let mut i = 0;
-        while i < b.len() {
-            if b[i] == b'%' && i + 2 < b.len() {
-                if let Ok(hex_str) = std::str::from_utf8(&b[i + 1..i + 3]) {
-                    if let Ok(val) = u8::from_str_radix(hex_str, 16) {
-                        bytes.push(val);
-                        i += 3;
-                        continue;
-                    }
-                }
-            }
-            bytes.push(b[i]);
-            i += 1;
+fn focus_x11_window(handles: Option<(*mut libc::c_void, libc::c_ulong)>) {
+    if let Some((dpy, win)) = handles {
+        unsafe {
+            // RevertToParent = 2, CurrentTime = 0
+            XSetInputFocus(dpy, win, 2, 0);
+            XFlush(dpy);
         }
-        String::from_utf8_lossy(&bytes).into_owned()
-    } else {
-        trimmed.to_string()
     }
 }
 
@@ -518,6 +510,8 @@ fn main() {
     // Prevent GNOME/Mutter from bypassing the compositor on frameless GL windows
     sdl2::hint::set("SDL_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR", "0");
     sdl2::hint::set("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", "0");
+    // Ensure first click/drag after dropping a file or switching focus is never swallowed
+    sdl2::hint::set("SDL_MOUSE_FOCUS_CLICKTHROUGH", "1");
 
     let sdl = sdl2::init().expect("Failed to initialize SDL2");
     let video = sdl.video().expect("Failed to initialize SDL2 video");
@@ -637,8 +631,23 @@ fn main() {
     let mut pointer_over_controls = false;
     let mut osd: Option<OsdToast> = None;
     let mut initial_aspect_snapped = false;
+    let mut window_positioned_once = false;
     let mut eof_handled = false;
     let mut edge_cursors = EdgeCursors::new();
+
+    // Non-blocking background folder playlist scanner
+    let (scan_tx, scan_req_rx) = std::sync::mpsc::channel::<String>();
+    let (scan_res_tx, scan_rx) = std::sync::mpsc::channel::<(String, Vec<String>)>();
+    std::thread::spawn(move || {
+        while let Ok(mut path) = scan_req_rx.recv() {
+            while let Ok(newer) = scan_req_rx.try_recv() {
+                path = newer;
+            }
+            let items = scan_folder_playlist(&path);
+            let _ = scan_res_tx.send((path, items));
+            push_sdl_wakeup(user_event_type);
+        }
+    });
 
     // Hold-click + drag window movement state
     let mut drag_move_start: Option<(i32, i32, i32, i32, bool)> = None; // (gx, gy, wx, wy, dragging)
@@ -668,13 +677,16 @@ fn main() {
         state.has_file = true;
         state.is_image = img_mode;
         state.current_path = clean.clone();
+        state.duration = 0.0;
+        state.time_pos = 0.0;
         state.scale_x = 1.0;
         state.scale_y = 1.0;
         mpv.reset_video_scale();
         *initial_aspect_snapped = false;
         *eof_handled = false;
         if refresh_playlist || state.playlist.is_empty() {
-            state.playlist = scan_folder_playlist(&clean);
+            state.playlist = vec![clean.clone()];
+            let _ = scan_tx.send(clean.clone());
         }
         let name = std::path::Path::new(&clean)
             .file_name()
@@ -706,9 +718,10 @@ fn main() {
     let mut running = true;
 
     while running {
-        // Wait briefly for SDL/mpv events (16ms when animating/OSD/pending click, 33ms otherwise)
-        let wait_ms = if osd.is_some()
-            || pending_single_click.is_some()
+        // Wait briefly for SDL/mpv events (8ms when waiting for snappy single-click, 16ms animating, 33ms idle)
+        let wait_ms = if pending_single_click.is_some() {
+            8
+        } else if osd.is_some()
             || (cursor_inside && last_mouse_move.elapsed() < Duration::from_secs(3))
         {
             16
@@ -854,6 +867,14 @@ fn main() {
                             &mut eof_handled,
                             &mut last_mouse_move,
                         );
+                        // Keep controls immediately responsive and claim X11 focus so the very first click/drag works
+                        window.raise();
+                        focus_x11_window(x11_handles);
+                        cursor_inside = true;
+                        pointer_over_controls = false;
+                        drag_move_start = None;
+                        pending_single_click = None;
+                        last_mouse_move = Instant::now();
                     }
                     Event::KeyDown {
                         keycode,
@@ -1146,13 +1167,20 @@ fn main() {
             break;
         }
 
-        // Fire single-click Play/Pause only after 220ms so double-click never toggles Play/Pause
+        // Fire single-click Play/Pause after 145ms so it feels snappy while fast double-click still triggers Fullscreen cleanly
         if let Some(clicked_at) = pending_single_click {
-            if clicked_at.elapsed() >= Duration::from_millis(220) {
+            if clicked_at.elapsed() >= Duration::from_millis(145) {
                 pending_single_click = None;
                 if state.has_file && !state.is_image {
                     mpv.toggle_pause();
                 }
+            }
+        }
+
+        // Apply completed background folder playlist scans without blocking UI
+        while let Ok((for_path, items)) = scan_rx.try_recv() {
+            if state.current_path == for_path {
+                state.playlist = items;
             }
         }
 
@@ -1209,6 +1237,9 @@ fn main() {
             if let Some(ar) = mpv.get_double("video-params/aspect") {
                 if ar > 0.1 {
                     state.aspect = ar;
+                    if !state.is_image && state.duration > 2.0 {
+                        preview.prewarm(state.duration, ar);
+                    }
                     if !initial_aspect_snapped && !state.fullscreen {
                         initial_aspect_snapped = true;
                         if state.lock_aspect {
@@ -1216,10 +1247,14 @@ fn main() {
                         }
                         let (tw, th) = compute_initial_window_size(ar, 600.0, 220, 200);
                         let _ = window.set_size(tw, th);
-                        window.set_position(
-                            sdl2::video::WindowPos::Centered,
-                            sdl2::video::WindowPos::Centered,
-                        );
+                        // Center ONLY on the very first opened file; on drag-drop / next video keep current position
+                        if !window_positioned_once {
+                            window_positioned_once = true;
+                            window.set_position(
+                                sdl2::video::WindowPos::Centered,
+                                sdl2::video::WindowPos::Centered,
+                            );
+                        }
                     }
                 }
             }
