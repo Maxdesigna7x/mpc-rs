@@ -5,6 +5,7 @@ use mpc_rs::layout::{
     compute_bar_layout, compute_initial_window_size, compute_preview_dimensions, detect_edge_zone,
     format_time, is_media_ext, normalize_drop_path,
 };
+use mpc_rs::mpv_ffi::{MpvPlayer, MPV_EVENT_FILE_LOADED, MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_SEEK};
 use mpc_rs::preview::{decode_preview_frame, decode_preview_strip, PreviewManager};
 use mpc_rs::ui::{draw_hud, OsdKind, OsdToast, PlaybackState};
 
@@ -263,8 +264,105 @@ fn main() {
                 (strip_stats.p50_us / 1000.0) / last_count as f64
             );
         }
+
+        // 8. Real libmpv seek & loop-file wraparound latency (exact, keyframes, relative, EOF->0s loop)
+        if let Ok(mpv) = MpvPlayer::new_headless() {
+            mpv.set_property_str("loop-file", "inf");
+            mpv.load_file(&video_path);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut loaded = false;
+            while Instant::now() < deadline {
+                let ev = mpv.wait_event_id(0.05);
+                if ev == MPV_EVENT_PLAYBACK_RESTART || ev == MPV_EVENT_FILE_LOADED {
+                    if mpv.get_double("duration").unwrap_or(0.0) > 1.0 {
+                        loaded = true;
+                        break;
+                    }
+                }
+            }
+            if loaded {
+                let dur = mpv.get_double("duration").unwrap_or(20.0);
+                let wait_restart = |mpv: &MpvPlayer| {
+                    let dl = Instant::now() + Duration::from_secs(3);
+                    while Instant::now() < dl {
+                        if mpv.wait_event_id(0.05) == MPV_EVENT_PLAYBACK_RESTART {
+                            break;
+                        }
+                    }
+                };
+                mpv.drain_events();
+
+                // 8a. Seek absolute (exact)
+                let mut i = 0usize;
+                let targets = [0.2, 0.55, 0.85, 0.15, 0.7, 0.4, 0.9, 0.3];
+                print_stats(&measure("mpv::seek_absolute (exact)", 2, 12, || {
+                    let t = (dur * targets[i % targets.len()]).clamp(0.5, (dur - 0.5).max(0.5));
+                    i += 1;
+                    mpv.drain_events();
+                    mpv.seek_absolute(t, true);
+                    wait_restart(&mpv);
+                }));
+
+                // 8b. Seek absolute (keyframes / fast)
+                i = 0;
+                print_stats(&measure("mpv::seek_absolute (keyframes/fast)", 2, 12, || {
+                    let t = (dur * targets[i % targets.len()]).clamp(0.5, (dur - 0.5).max(0.5));
+                    i += 1;
+                    mpv.drain_events();
+                    mpv.seek_absolute(t, false);
+                    wait_restart(&mpv);
+                }));
+
+                // 8c. Seek relative (+5s / -5s, arrows & timeline scroll)
+                let mut dir = 1.0_f64;
+                mpv.seek_absolute(dur * 0.5, false);
+                wait_restart(&mpv);
+                print_stats(&measure("mpv::seek_relative (+5s / -5s)", 2, 12, || {
+                    dir = -dir;
+                    mpv.drain_events();
+                    mpv.seek_relative(dir * 5.0);
+                    wait_restart(&mpv);
+                }));
+
+                // 8d. Loop-file wraparound latency (seek near EOF, measure SEEK -> PLAYBACK_RESTART at 0s)
+                let mut loop_samples = Vec::new();
+                for _ in 0..5 {
+                    mpv.drain_events();
+                    mpv.seek_absolute((dur - 0.15).max(0.0), true);
+                    wait_restart(&mpv);
+                    // Wait for natural EOF loop seek to start, then time until PLAYBACK_RESTART
+                    let dl = Instant::now() + Duration::from_secs(2);
+                    let mut seek_start: Option<Instant> = None;
+                    while Instant::now() < dl {
+                        let ev = mpv.wait_event_id(0.05);
+                        if ev == MPV_EVENT_SEEK && seek_start.is_none() {
+                            seek_start = Some(Instant::now());
+                        } else if ev == MPV_EVENT_PLAYBACK_RESTART {
+                            if let Some(t0) = seek_start {
+                                loop_samples.push(t0.elapsed().as_nanos() as f64 / 1000.0);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !loop_samples.is_empty() {
+                    loop_samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    let n = loop_samples.len();
+                    let mean_us = loop_samples.iter().sum::<f64>() / n as f64;
+                    let s = Stats {
+                        name: "mpv::loop_file wraparound (EOF -> 0s)".into(),
+                        iters: n,
+                        mean_us,
+                        p50_us: loop_samples[(n * 50 / 100).min(n - 1)],
+                        p95_us: loop_samples[(n * 95 / 100).min(n - 1)],
+                        p99_us: loop_samples[n - 1],
+                    };
+                    print_stats(&s);
+                }
+            }
+        }
     }
 
-    // 8. Frame budget summary (60 FPS = 16,667 us, 144 FPS = 6,944 us)
+    // 9. Frame budget summary (60 FPS = 16,667 us, 144 FPS = 6,944 us)
     let _ = Duration::from_millis(16);
 }

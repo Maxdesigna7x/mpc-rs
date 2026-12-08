@@ -44,6 +44,11 @@ pub struct MpvEvent {
 pub const MPV_FORMAT_FLAG: c_int = 3;
 pub const MPV_FORMAT_DOUBLE: c_int = 5;
 
+pub const MPV_EVENT_NONE: c_int = 0;
+pub const MPV_EVENT_FILE_LOADED: c_int = 8;
+pub const MPV_EVENT_SEEK: c_int = 20;
+pub const MPV_EVENT_PLAYBACK_RESTART: c_int = 21;
+
 pub const MPV_RENDER_PARAM_INVALID: c_int = 0;
 pub const MPV_RENDER_PARAM_API_TYPE: c_int = 1;
 pub const MPV_RENDER_PARAM_OPENGL_INIT_PARAMS: c_int = 2;
@@ -106,7 +111,46 @@ pub struct MpvPlayer {
 }
 
 impl MpvPlayer {
+    fn configure_common(&self, vo: &str) {
+        self.set_option("vo", vo);
+        self.set_option("hwdec", "auto-safe");
+        self.set_option("keep-open", "yes");
+        self.set_option("osc", "no");
+        self.set_option("osd-level", "0");
+        self.set_option("input-default-bindings", "no");
+        self.set_option("input-vo-keyboard", "no");
+        self.set_option("video-timing-offset", "0");
+
+        // Instant seek & near-zero-gap loop: keep local video in RAM demuxer cache
+        self.set_option("cache", "yes");
+        self.set_option("demuxer-seekable-cache", "yes");
+        self.set_option("demuxer-max-bytes", "128MiB");
+        self.set_option("demuxer-max-back-bytes", "128MiB");
+        self.set_option("demuxer-readahead-secs", "20");
+
+        // Ultra-snappy audio resume on seek & loop (20ms buffer + no initial sync stall)
+        self.set_option("audio-buffer", "0.02");
+        self.set_option("gapless-audio", "yes");
+        self.set_option("audio-stream-silence", "yes");
+        self.set_option("initial-audio-sync", "no");
+
+        // Fast keyframe seeking & minimum decoder frame-queue latency
+        self.set_option("hr-seek", "no");
+        self.set_option("hr-seek-framedrop", "yes");
+        self.set_option("vd-lavc-fast", "yes");
+        self.set_option("vd-lavc-dr", "yes");
+        self.set_option("video-latency-hacks", "yes");
+    }
+
     pub fn new() -> Result<Self, String> {
+        Self::new_with_vo("libmpv", false)
+    }
+
+    pub fn new_headless() -> Result<Self, String> {
+        Self::new_with_vo("null", true)
+    }
+
+    fn new_with_vo(vo: &str, silent_audio: bool) -> Result<Self, String> {
         unsafe {
             let c_locale = CString::new("C").unwrap();
             libc::setlocale(libc::LC_NUMERIC, c_locale.as_ptr());
@@ -123,14 +167,10 @@ impl MpvPlayer {
                 wakeup_drop: None,
             };
 
-            player.set_option("vo", "libmpv");
-            player.set_option("hwdec", "auto-safe");
-            player.set_option("keep-open", "yes");
-            player.set_option("osc", "no");
-            player.set_option("osd-level", "0");
-            player.set_option("input-default-bindings", "no");
-            player.set_option("input-vo-keyboard", "no");
-            player.set_option("video-timing-offset", "0");
+            player.configure_common(vo);
+            if silent_audio {
+                player.set_option("ao", "null");
+            }
 
             let err = mpv_initialize(handle);
             if err < 0 {
@@ -276,6 +316,17 @@ impl MpvPlayer {
         }
     }
 
+    pub fn wait_event_id(&self, timeout_secs: f64) -> i32 {
+        unsafe {
+            let ev = mpv_wait_event(self.handle, timeout_secs);
+            if ev.is_null() {
+                0
+            } else {
+                (*ev).event_id
+            }
+        }
+    }
+
     pub fn set_option(&self, name: &str, val: &str) {
         if let (Ok(n), Ok(v)) = (CString::new(name), CString::new(val)) {
             unsafe {
@@ -338,7 +389,7 @@ impl MpvPlayer {
 
     pub fn seek_relative(&self, delta: f64) {
         let s = format!("{:.2}", delta);
-        self.command_async(&["seek", &s, "relative"]);
+        self.command_async(&["seek", &s, "relative+keyframes"]);
     }
 
     pub fn set_volume(&self, vol: f64) {

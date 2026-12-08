@@ -57,6 +57,9 @@ Presupuesto de frame: **16,667 µs** (60 FPS) / **6,944 µs** (144 FPS).
 | `fs::scan_folder_playlist` en hilo UI | 68.69 µs (bloqueante) | **0.00 µs en UI** | Asíncrono en hilo worker (`45.13 µs` en background) |
 | `preview::decode_preview_frame` (frío, 1 frame) | 71.56 ms | 67.64 ms | Fallback bajo demanda |
 | `preview::decode_preview_strip` (16 frames, 1 paso) | 71.56 ms / frame | **5.34 ms / frame** (85.41 ms total) | **12.7× más rápido por miniatura** (pre-warming asíncrono) |
+| `mpv::seek_absolute` (clic timeline: exact → keyframes) | 35.93 ms (p95 48.24 ms) | **23.78 ms** (p95 **25.24 ms**) | **1.51× más rápido** + sin re-seek al soltar drag |
+| `mpv::seek_relative` (+5s / -5s flechas y scroll) | 28.11 ms | **26.10 ms** (`relative+keyframes`) | RAM cache + `audio-buffer=0.02` + `initial-audio-sync=no` |
+| `mpv::loop_file wraparound` (EOF → 0s) | 131.15 ms | **81.63 ms** | **38% más rápido** (y mucho menos pause en PipeWire/PulseAudio) |
 
 ---
 
