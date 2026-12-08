@@ -1,0 +1,18 @@
+[package]
+name = "mpc-rs"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+egui = "0.31"
+egui_glow = "0.31"
+glow = "0.16"
+libc = "0.2"
+rfd = "0.15"
+sdl2 = "0.37"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
