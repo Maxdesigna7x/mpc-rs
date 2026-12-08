@@ -154,7 +154,17 @@ pub fn format_time(secs: f64) -> String {
     }
 }
 
-pub fn is_media_ext(path: &Path) -> bool {
+pub fn is_image_ext(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "avif" | "jxl" | "ico"
+    )
+}
+
+pub fn is_video_or_audio_ext(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
@@ -163,6 +173,10 @@ pub fn is_media_ext(path: &Path) -> bool {
         "mp4" | "mkv" | "webm" | "avi" | "mov" | "flv" | "wmv" | "m4v" | "ts" | "mpg" | "mpeg"
             | "ogv" | "3gp" | "mp3" | "flac" | "wav" | "ogg" | "m4a"
     )
+}
+
+pub fn is_media_ext(path: &Path) -> bool {
+    is_video_or_audio_ext(path) || is_image_ext(path)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -287,6 +301,11 @@ mod tests {
         assert!(is_media_ext(Path::new("movie.mp4")));
         assert!(is_media_ext(Path::new("VIDEO.MKV")));
         assert!(is_media_ext(Path::new("clip.WebM")));
+        assert!(is_image_ext(Path::new("photo.jpg")));
+        assert!(is_image_ext(Path::new("SCREENSHOT.PNG")));
+        assert!(is_image_ext(Path::new("pic.webp")));
+        assert!(is_media_ext(Path::new("pic.webp")));
+        assert!(!is_image_ext(Path::new("movie.mp4")));
         assert!(!is_media_ext(Path::new("notes.txt")));
         assert!(!is_media_ext(Path::new("no_extension")));
     }

@@ -7,6 +7,7 @@ fn sample_state(width_playlist: usize) -> PlaybackState {
         .collect();
     PlaybackState {
         has_file: true,
+        is_image: false,
         current_path: "/tmp/video_000.mp4".into(),
         title: "video_000.mp4".into(),
         paused: false,

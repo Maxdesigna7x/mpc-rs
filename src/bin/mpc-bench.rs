@@ -56,6 +56,7 @@ fn make_state(playlist_len: usize, show_playlist: bool, show_overflow: bool) -> 
         .collect();
     PlaybackState {
         has_file: true,
+        is_image: false,
         current_path: "/home/randy/Descargas/videos/clip_0000.mp4".into(),
         title: "clip_0000.mp4".into(),
         paused: false,

@@ -18,6 +18,7 @@ const ICON_MUTED: Color32 = Color32::from_rgb(155, 148, 140);
 
 pub struct PlaybackState {
     pub has_file: bool,
+    pub is_image: bool,
     pub current_path: String,
     pub title: String,
     pub paused: bool,
@@ -342,7 +343,7 @@ pub fn draw_hud(
             });
     }
 
-    if !state.has_file || (!show_controls && !*is_scrubbing) {
+    if !state.has_file || state.is_image || (!show_controls && !*is_scrubbing) {
         return actions;
     }
 

@@ -10,7 +10,7 @@ use sdl2::mouse::{Cursor, MouseButton, SystemCursor};
 use sdl2::sys;
 use sdl2::video::{FullscreenType, GLProfile, SwapInterval};
 
-use mpc_rs::layout::{compute_initial_window_size, is_media_ext};
+use mpc_rs::layout::{compute_initial_window_size, is_image_ext, is_video_or_audio_ext};
 use mpc_rs::mpv_ffi::MpvPlayer;
 use mpc_rs::preview::PreviewManager;
 use mpc_rs::ui::{self, draw_hud, OsdKind, OsdToast, PlaybackState};
@@ -362,8 +362,35 @@ fn push_sdl_wakeup(user_event_type: u32) {
     }
 }
 
+fn normalize_drop_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        // Simple percent-decoding for spaces and UTF-8 bytes
+        let mut bytes = Vec::with_capacity(rest.len());
+        let b = rest.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%' && i + 2 < b.len() {
+                if let Ok(hex_str) = std::str::from_utf8(&b[i + 1..i + 3]) {
+                    if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                        bytes.push(val);
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+            bytes.push(b[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn scan_folder_playlist(file_path: &str) -> Vec<String> {
     let p = std::path::Path::new(file_path);
+    let image_mode = is_image_ext(p);
     let Some(dir) = p.parent() else {
         return vec![file_path.to_string()];
     };
@@ -372,7 +399,14 @@ fn scan_folder_playlist(file_path: &str) -> Vec<String> {
         .into_iter()
         .flatten()
         .filter_map(|e| e.ok().map(|entry| entry.path()))
-        .filter(|path| path.is_file() && is_media_ext(path))
+        .filter(|path| {
+            path.is_file()
+                && if image_mode {
+                    is_image_ext(path)
+                } else {
+                    is_video_or_audio_ext(path)
+                }
+        })
         .filter_map(|path| path.to_str().map(|s| s.to_string()))
         .collect();
     items.sort_by_key(|s| s.to_ascii_lowercase());
@@ -385,10 +419,11 @@ fn scan_folder_playlist(file_path: &str) -> Vec<String> {
 fn pick_video_file() -> Option<String> {
     rfd::FileDialog::new()
         .add_filter(
-            "Video / Audio",
+            "Video / Imagen / Audio",
             &[
                 "mp4", "mkv", "webm", "avi", "mov", "flv", "wmv", "m4v", "ts", "mpg", "mpeg",
-                "ogv", "3gp", "mp3", "flac", "wav", "ogg", "m4a",
+                "ogv", "3gp", "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "avif",
+                "mp3", "flac", "wav", "ogg", "m4a",
             ],
         )
         .pick_file()
@@ -504,6 +539,10 @@ fn main() {
         .expect("Failed to create SDL2 window");
 
     let _ = window.set_minimum_size(220, 200);
+    unsafe {
+        sys::SDL_SetWindowAlwaysOnTop(window.raw(), sys::SDL_bool::SDL_TRUE);
+        sys::SDL_EventState(sys::SDL_EventType::SDL_DROPFILE as u32, sys::SDL_ENABLE as i32);
+    }
 
     let _gl_ctx = window
         .gl_create_context()
@@ -569,6 +608,7 @@ fn main() {
 
     let mut state = PlaybackState {
         has_file: false,
+        is_image: false,
         current_path: String::new(),
         title: String::new(),
         paused: false,
@@ -588,6 +628,7 @@ fn main() {
         playlist: Vec::new(),
     };
 
+    let mut always_on_top = true;
     let mut is_scrubbing = false;
     let mut controls_always_hidden = false;
     let mut cursor_inside = false;
@@ -602,7 +643,7 @@ fn main() {
     // Hold-click + drag window movement state
     let mut drag_move_start: Option<(i32, i32, i32, i32, bool)> = None; // (gx, gy, wx, wy, dragging)
 
-    let open_file = |path: &str,
+    let open_file = |raw_path: &str,
                      refresh_playlist: bool,
                      mpv: &MpvPlayer,
                      preview: &mut PreviewManager,
@@ -611,23 +652,34 @@ fn main() {
                      initial_aspect_snapped: &mut bool,
                      eof_handled: &mut bool,
                      last_mouse_move: &mut Instant| {
-        mpv.load_file(path);
-        mpv.set_property_str("loop-file", if state.loop_mode { "inf" } else { "no" });
-        preview.set_file(path);
+        let clean = normalize_drop_path(raw_path);
+        let img_mode = is_image_ext(std::path::Path::new(&clean));
+        mpv.set_property_str("image-display-duration", "inf");
+        mpv.load_file(&clean);
+        mpv.set_property_str(
+            "loop-file",
+            if img_mode || state.loop_mode { "inf" } else { "no" },
+        );
+        if img_mode {
+            preview.set_file("");
+        } else {
+            preview.set_file(&clean);
+        }
         state.has_file = true;
-        state.current_path = path.to_string();
+        state.is_image = img_mode;
+        state.current_path = clean.clone();
         state.scale_x = 1.0;
         state.scale_y = 1.0;
         mpv.reset_video_scale();
         *initial_aspect_snapped = false;
         *eof_handled = false;
         if refresh_playlist || state.playlist.is_empty() {
-            state.playlist = scan_folder_playlist(path);
+            state.playlist = scan_folder_playlist(&clean);
         }
-        let name = std::path::Path::new(path)
+        let name = std::path::Path::new(&clean)
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or(path)
+            .unwrap_or(&clean)
             .to_string();
         state.title = name.clone();
         let _ = window.set_title(&format!("{name} — MPC-RS"));
@@ -758,7 +810,12 @@ fn main() {
                                 if !was_dragging && !pointer_over_controls && state.has_file {
                                     if pending_single_click.take().is_some() {
                                         // Second click within 220ms -> Fullscreen ONLY (never toggles pause!)
-                                        toggle_fullscreen(&mut window, &mut state, x11_handles);
+                                        toggle_fullscreen(
+                                            &mut window,
+                                            &mut state,
+                                            x11_handles,
+                                            always_on_top,
+                                        );
                                     } else {
                                         pending_single_click = Some(Instant::now());
                                     }
@@ -893,12 +950,43 @@ fn main() {
                             let shift = keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD);
                             match kc {
                                 Keycode::Space => {
-                                    if state.has_file {
+                                    if state.has_file && !state.is_image {
                                         mpv.toggle_pause();
                                     }
                                 }
                                 Keycode::Left => {
-                                    if state.has_file {
+                                    if state.has_file && state.is_image {
+                                        if state.playlist.len() > 1 {
+                                            let cur = state
+                                                .playlist
+                                                .iter()
+                                                .position(|p| p == &state.current_path)
+                                                .unwrap_or(0);
+                                            let prev = if cur == 0 {
+                                                state.playlist.len() - 1
+                                            } else {
+                                                cur - 1
+                                            };
+                                            let target = state.playlist[prev].clone();
+                                            open_file(
+                                                &target,
+                                                false,
+                                                &mpv,
+                                                &mut preview,
+                                                &mut state,
+                                                &mut window,
+                                                &mut initial_aspect_snapped,
+                                                &mut eof_handled,
+                                                &mut last_mouse_move,
+                                            );
+                                            osd = Some(OsdToast::new(OsdKind::Message(format!(
+                                                "{} / {} · {}",
+                                                prev + 1,
+                                                state.playlist.len(),
+                                                state.title
+                                            ))));
+                                        }
+                                    } else if state.has_file {
                                         let step = if shift { -30.0 } else { -5.0 };
                                         let target =
                                             (state.time_pos + step).clamp(0.0, state.duration);
@@ -912,7 +1000,34 @@ fn main() {
                                     }
                                 }
                                 Keycode::Right => {
-                                    if state.has_file {
+                                    if state.has_file && state.is_image {
+                                        if state.playlist.len() > 1 {
+                                            let cur = state
+                                                .playlist
+                                                .iter()
+                                                .position(|p| p == &state.current_path)
+                                                .unwrap_or(0);
+                                            let next = (cur + 1) % state.playlist.len();
+                                            let target = state.playlist[next].clone();
+                                            open_file(
+                                                &target,
+                                                false,
+                                                &mpv,
+                                                &mut preview,
+                                                &mut state,
+                                                &mut window,
+                                                &mut initial_aspect_snapped,
+                                                &mut eof_handled,
+                                                &mut last_mouse_move,
+                                            );
+                                            osd = Some(OsdToast::new(OsdKind::Message(format!(
+                                                "{} / {} · {}",
+                                                next + 1,
+                                                state.playlist.len(),
+                                                state.title
+                                            ))));
+                                        }
+                                    } else if state.has_file {
                                         let step = if shift { 30.0 } else { 5.0 };
                                         let target =
                                             (state.time_pos + step).clamp(0.0, state.duration);
@@ -949,11 +1064,39 @@ fn main() {
                                 }
                                 Keycode::Escape => {
                                     if state.fullscreen {
-                                        toggle_fullscreen(&mut window, &mut state, x11_handles);
+                                        toggle_fullscreen(
+                                            &mut window,
+                                            &mut state,
+                                            x11_handles,
+                                            always_on_top,
+                                        );
                                     }
                                 }
                                 Keycode::F | Keycode::Return | Keycode::KpEnter => {
-                                    toggle_fullscreen(&mut window, &mut state, x11_handles);
+                                    toggle_fullscreen(
+                                        &mut window,
+                                        &mut state,
+                                        x11_handles,
+                                        always_on_top,
+                                    );
+                                }
+                                Keycode::T => {
+                                    always_on_top = !always_on_top;
+                                    unsafe {
+                                        sys::SDL_SetWindowAlwaysOnTop(
+                                            window.raw(),
+                                            if always_on_top || state.fullscreen {
+                                                sys::SDL_bool::SDL_TRUE
+                                            } else {
+                                                sys::SDL_bool::SDL_FALSE
+                                            },
+                                        );
+                                    }
+                                    osd = Some(OsdToast::new(OsdKind::Message(if always_on_top {
+                                        "Siempre encima: ON".into()
+                                    } else {
+                                        "Siempre encima: OFF".into()
+                                    })));
                                 }
                                 Keycode::A => {
                                     toggle_aspect_lock(
@@ -1007,7 +1150,7 @@ fn main() {
         if let Some(clicked_at) = pending_single_click {
             if clicked_at.elapsed() >= Duration::from_millis(220) {
                 pending_single_click = None;
-                if state.has_file {
+                if state.has_file && !state.is_image {
                     mpv.toggle_pause();
                 }
             }
@@ -1256,7 +1399,7 @@ fn main() {
             }
         }
         if actions.toggle_fullscreen {
-            toggle_fullscreen(&mut window, &mut state, x11_handles);
+            toggle_fullscreen(&mut window, &mut state, x11_handles, always_on_top);
         }
         if actions.open_file_dialog {
             if let Some(p) = pick_video_file() {
@@ -1316,15 +1459,23 @@ fn toggle_fullscreen(
     window: &mut sdl2::video::Window,
     state: &mut PlaybackState,
     x11_handles: Option<(*mut libc::c_void, libc::c_ulong)>,
+    always_on_top: bool,
 ) {
     // Save exact global mouse position before fullscreen transition so SDL2/WM never warps it
     let (gx, gy) = sdl_global_mouse();
 
     if state.fullscreen {
-        unsafe {
-            sys::SDL_SetWindowAlwaysOnTop(window.raw(), sys::SDL_bool::SDL_FALSE);
-        }
         let _ = window.set_fullscreen(FullscreenType::Off);
+        unsafe {
+            sys::SDL_SetWindowAlwaysOnTop(
+                window.raw(),
+                if always_on_top {
+                    sys::SDL_bool::SDL_TRUE
+                } else {
+                    sys::SDL_bool::SDL_FALSE
+                },
+            );
+        }
         state.fullscreen = false;
         if state.lock_aspect && state.has_file && state.aspect > 0.1 {
             set_x11_aspect_hint(x11_handles, Some(state.aspect));
