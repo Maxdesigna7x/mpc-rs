@@ -444,11 +444,18 @@ pub fn draw_hud(
                 if seek_resp.drag_started() {
                     *is_scrubbing = true;
                 }
-                if seek_resp.dragged() || seek_resp.clicked() {
+                if seek_resp.dragged() {
                     actions.seek_to = Some((frac as f64 * duration, false));
+                } else if seek_resp.clicked() {
+                    actions.seek_to = Some((frac as f64 * duration, true));
                 }
             }
             if seek_resp.drag_stopped() {
+                if let Some(pointer) = seek_resp.interact_pointer_pos() {
+                    let frac =
+                        ((pointer.x - track_rect.left()) / track_rect.width()).clamp(0.0, 1.0);
+                    actions.seek_to = Some((frac as f64 * duration, true));
+                }
                 *is_scrubbing = false;
             }
 

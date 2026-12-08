@@ -389,7 +389,7 @@ impl MpvPlayer {
 
     pub fn seek_relative(&self, delta: f64) {
         let s = format!("{:.2}", delta);
-        self.command_async(&["seek", &s, "relative+keyframes"]);
+        self.command_async(&["seek", &s, "relative+exact"]);
     }
 
     pub fn set_volume(&self, vol: f64) {

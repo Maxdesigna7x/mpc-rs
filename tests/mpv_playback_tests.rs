@@ -41,15 +41,20 @@ fn test_mpv_fast_seek_and_loop_latency() {
     }
     assert!(dur > 1.0, "Expected valid video duration > 1s, got {dur}");
 
-    // 1. Fast keyframe absolute seek (timeline click/drag)
+    // 1. Exact absolute seek (timeline click) — must be BOTH fast (<150ms) and accurate (<0.35s)
     mpv.drain_events();
     let target = (dur * 0.5).clamp(0.5, dur - 0.5);
-    mpv.seek_absolute(target, false);
+    mpv.seek_absolute(target, true);
     let abs_elapsed = wait_restart(&mpv);
+    let landed = mpv.get_double("time-pos").unwrap_or(-1.0);
     assert!(
         abs_elapsed < Duration::from_millis(150),
-        "Fast absolute seek too slow: {:?}",
+        "Exact absolute seek too slow: {:?}",
         abs_elapsed
+    );
+    assert!(
+        (landed - target).abs() < 0.35,
+        "Exact seek missed target! target={target:.2}s, landed={landed:.2}s"
     );
 
     // 2. Relative seek (arrow keys & timeline scroll)
