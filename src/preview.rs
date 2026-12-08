@@ -160,21 +160,8 @@ impl Drop for PreviewManager {
     }
 }
 
-fn decode_preview_frame(path: &str, time_secs: f64, aspect: f64) -> Option<PreviewImage> {
-    let safe_aspect = if aspect > 0.15 && aspect < 6.0 {
-        aspect
-    } else {
-        16.0 / 9.0
-    };
-    let (w, h) = if safe_aspect >= 1.0 {
-        let w = MAX_PREVIEW_DIM.round() as usize;
-        let h = ((MAX_PREVIEW_DIM / safe_aspect).round() as usize).max(64);
-        (w & !1, h & !1)
-    } else {
-        let h = MAX_PREVIEW_DIM.round() as usize;
-        let w = ((MAX_PREVIEW_DIM * safe_aspect).round() as usize).max(64);
-        (w & !1, h & !1)
-    };
+pub fn decode_preview_frame(path: &str, time_secs: f64, aspect: f64) -> Option<PreviewImage> {
+    let (w, h) = crate::layout::compute_preview_dimensions(aspect, MAX_PREVIEW_DIM);
     let expected_bytes = w * h * 4;
     let ss = format!("{:.2}", time_secs.max(0.0));
     let scale = format!("scale={w}:{h}");

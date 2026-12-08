@@ -1,7 +1,3 @@
-mod mpv_ffi;
-mod preview;
-mod ui;
-
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -14,9 +10,10 @@ use sdl2::mouse::{Cursor, MouseButton, SystemCursor};
 use sdl2::sys;
 use sdl2::video::{FullscreenType, GLProfile, SwapInterval};
 
-use crate::mpv_ffi::MpvPlayer;
-use crate::preview::PreviewManager;
-use crate::ui::{draw_hud, OsdKind, OsdToast, PlaybackState};
+use mpc_rs::layout::{compute_initial_window_size, is_media_ext};
+use mpc_rs::mpv_ffi::MpvPlayer;
+use mpc_rs::preview::PreviewManager;
+use mpc_rs::ui::{self, draw_hud, OsdKind, OsdToast, PlaybackState};
 
 // --- X11 WM_NORMAL_HINTS PAspect FFI (synced natively by SDL2's XSync backend) ---
 #[repr(C)]
@@ -363,17 +360,6 @@ fn push_sdl_wakeup(user_event_type: u32) {
         ev.type_ = user_event_type;
         sys::SDL_PushEvent(&mut ev);
     }
-}
-
-fn is_media_ext(path: &std::path::Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "mp4" | "mkv" | "webm" | "avi" | "mov" | "flv" | "wmv" | "m4v" | "ts" | "mpg" | "mpeg"
-            | "ogv" | "3gp" | "mp3" | "flac" | "wav" | "ogg" | "m4a"
-    )
 }
 
 fn scan_folder_playlist(file_path: &str) -> Vec<String> {
@@ -1085,19 +1071,7 @@ fn main() {
                         if state.lock_aspect {
                             set_x11_aspect_hint(x11_handles, Some(ar));
                         }
-                        // Fit video inside 600x600 bounding box preserving aspect ratio, always centered
-                        let max_dim = 600.0_f64;
-                        let (tw, th) = if ar >= 1.0 {
-                            (
-                                max_dim.round() as u32,
-                                (max_dim / ar).round().max(200.0) as u32,
-                            )
-                        } else {
-                            (
-                                (max_dim * ar).round().max(220.0) as u32,
-                                max_dim.round() as u32,
-                            )
-                        };
+                        let (tw, th) = compute_initial_window_size(ar, 600.0, 220, 200);
                         let _ = window.set_size(tw, th);
                         window.set_position(
                             sdl2::video::WindowPos::Centered,
@@ -1208,6 +1182,16 @@ fn main() {
                 time_pos: secs,
                 duration: state.duration,
                 delta: None,
+            }));
+        }
+        if let Some(delta) = actions.seek_relative {
+            let target = (state.time_pos + delta).clamp(0.0, state.duration);
+            mpv.seek_relative(delta);
+            state.time_pos = target;
+            osd = Some(OsdToast::new(OsdKind::Timeline {
+                time_pos: target,
+                duration: state.duration,
+                delta: Some(delta),
             }));
         }
         if let Some(vol) = actions.set_volume {

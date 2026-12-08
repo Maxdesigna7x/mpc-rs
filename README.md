@@ -61,6 +61,7 @@ Para generar tu propio `.deb`:
 bash packaging/build-deb.sh 0.1.0
 ```
 
-## Arquitectura
+## Arquitectura y Benchmarks
 
-Consulta [`ARCHITECTURE.md`](ARCHITECTURE.md) para ver los detalles técnicos del renderizado OpenGL en un solo pase y la sincronización X11 `_NET_WM_SYNC_REQUEST` (`XSync`) en GNOME/Mutter + NVIDIA.
+- [`ARCHITECTURE.md`](ARCHITECTURE.md): detalles técnicos del renderizado OpenGL en un solo pase y la sincronización X11 `_NET_WM_SYNC_REQUEST` (`XSync`) en GNOME/Mutter + NVIDIA.
+- [`BENCHMARKS.md`](BENCHMARKS.md): suite de pruebas (`cargo test`), resultados medidos (`mpc-bench`) y oportunidades de optimización detectadas.

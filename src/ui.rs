@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use crate::layout::{compute_bar_layout, format_time, ControlItem};
 use crate::preview::PreviewManager;
 use egui::{
     Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2,
@@ -75,6 +76,7 @@ impl OsdToast {
 pub struct UiActions {
     pub toggle_pause: bool,
     pub seek_to: Option<(f64, bool)>,
+    pub seek_relative: Option<f64>,
     pub set_volume: Option<f64>,
     pub toggle_mute: bool,
     pub set_speed: Option<f64>,
@@ -88,18 +90,6 @@ pub struct UiActions {
     pub minimize_window: bool,
     pub close_window: bool,
     pub pointer_over_controls: bool,
-}
-
-pub fn format_time(secs: f64) -> String {
-    let total = secs.max(0.0).floor() as u64;
-    let h = total / 3600;
-    let m = (total % 3600) / 60;
-    let s = total % 60;
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m:02}:{s:02}")
-    }
 }
 
 pub fn draw_hud(
@@ -374,7 +364,7 @@ pub fn draw_hud(
         }
     }
 
-    egui::Area::new(egui::Id::new("liquid_glass_bar"))
+    let overflow_items = egui::Area::new(egui::Id::new("liquid_glass_bar"))
         .order(egui::Order::Middle)
         .fixed_pos(bar_rect.min)
         .show(ctx, |ui| {
@@ -466,6 +456,12 @@ pub fn draw_hud(
                 *is_scrubbing = false;
             }
 
+            // Mouse wheel scroll directly on the timeline seek bar (+/- 5s per notch)
+            let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
+            if seek_resp.hovered() && scroll_y.abs() > 0.01 {
+                actions.seek_relative = Some((scroll_y.signum() as f64) * 5.0);
+            }
+
             let thumb_pos = Pos2::new(track_rect.left() + track_rect.width() * progress, timeline_cy);
             painter.circle_filled(
                 thumb_pos,
@@ -493,10 +489,10 @@ pub fn draw_hud(
                 );
             }
 
-            // === TIER 2 (BOTTOM): ALL CONTROLS ===
+            // === TIER 2 (BOTTOM): PROGRESSIVE CONTROLS ===
             let cy = full_rect.bottom() - 24.0;
 
-            // Left: Play/Pause circle
+            // Left: Play/Pause circle (always visible)
             let play_d = 34.0;
             let play_rect = Rect::from_center_size(
                 Pos2::new(inner.left() + play_d * 0.5, cy),
@@ -519,7 +515,7 @@ pub fn draw_hud(
                 actions.toggle_pause = true;
             }
 
-            // Left: Time readout
+            // Left: Time readout (always visible)
             let time_str = format!(
                 "{} / {}",
                 format_time(state.time_pos),
@@ -539,28 +535,35 @@ pub fn draw_hud(
                 Color32::from_rgb(232, 224, 214),
             );
 
-            let compact = inner.width() < 460.0;
+            // Far right: Fullscreen button (always visible)
+            let fs_rect = Rect::from_center_size(
+                Pos2::new(inner.right() - 12.0, cy),
+                Vec2::splat(24.0),
+            );
+            let fs_resp = ui
+                .interact(fs_rect, ui.id().with("fs_btn"), Sense::click())
+                .on_hover_text("Pantalla completa (F / Enter)");
+            draw_fullscreen_icon(
+                painter,
+                fs_rect.center(),
+                if fs_resp.hovered() { THUMB_CREAM } else { ICON_COLOR },
+            );
+            if fs_resp.clicked() {
+                actions.toggle_fullscreen = true;
+            }
 
-            if compact {
-                // Compact mode (narrow/vertical videos): show only [...] summary button + Fullscreen on the right
-                let fs_rect = Rect::from_center_size(
-                    Pos2::new(inner.right() - 12.0, cy),
-                    Vec2::splat(24.0),
-                );
-                let fs_resp = ui
-                    .interact(fs_rect, ui.id().with("fs_btn"), Sense::click())
-                    .on_hover_text("Pantalla completa (F / Enter)");
-                draw_fullscreen_icon(
-                    painter,
-                    fs_rect.center(),
-                    if fs_resp.hovered() { THUMB_CREAM } else { ICON_COLOR },
-                );
-                if fs_resp.clicked() {
-                    actions.toggle_fullscreen = true;
-                }
+            // Progressive layout for the middle/right controls
+            let left_anchor = time_left + time_w + 10.0;
+            let right_anchor = fs_rect.left() - 6.0;
+            let available_w = (right_anchor - left_anchor).max(0.0);
+            let bar_layout = compute_bar_layout(available_w);
 
+            let mut right_cursor = right_anchor;
+
+            // If any items overflowed, draw the `...` toggle button right next to Fullscreen
+            if bar_layout.has_overflow() {
                 let more_rect = Rect::from_center_size(
-                    Pos2::new(fs_rect.left() - 18.0, cy),
+                    Pos2::new(right_cursor - 12.0, cy),
                     Vec2::splat(24.0),
                 );
                 let more_resp = ui
@@ -580,320 +583,287 @@ pub fn draw_hud(
                 if more_resp.clicked() {
                     actions.toggle_overflow_menu = true;
                 }
-            } else {
-                // Full mode: show all controls inline cleanly
-                let loop_x = time_left + time_w + 14.0;
-                let loop_rect =
-                    Rect::from_center_size(Pos2::new(loop_x + 11.0, cy), Vec2::splat(24.0));
-                let loop_resp = ui
-                    .interact(loop_rect, ui.id().with("loop_btn"), Sense::click())
-                    .on_hover_text(if state.loop_mode {
-                        "Repetir video actual (clic para pasar al siguiente)"
-                    } else {
-                        "Siguiente video en lista al terminar (clic para repetir)"
-                    });
-                let loop_col = if state.loop_mode {
-                    ACCENT_AMBER
-                } else if loop_resp.hovered() {
-                    THUMB_CREAM
-                } else {
-                    ICON_MUTED
-                };
-                draw_loop_or_next_icon(painter, loop_rect.center(), state.loop_mode, loop_col);
-                if loop_resp.clicked() {
-                    actions.toggle_loop = true;
-                }
-
-                let right_w =
-                    24.0 + 6.0 + 62.0 + 12.0 + 26.0 + 6.0 + 34.0 + 6.0 + 26.0 + 4.0 + 26.0 + 4.0 + 26.0;
-                let mut x = (inner.right() - right_w).max(loop_rect.right() + 10.0);
-
-                // Speaker / Mute
-                let spk_rect = Rect::from_center_size(Pos2::new(x + 12.0, cy), Vec2::splat(24.0));
-                let spk_resp = ui
-                    .interact(spk_rect, ui.id().with("mute_btn"), Sense::click())
-                    .on_hover_text("Silenciar (M)");
-                draw_speaker_icon(
-                    painter,
-                    spk_rect.center(),
-                    state.muted || state.volume <= 0.1,
-                    if spk_resp.hovered() { THUMB_CREAM } else { ICON_COLOR },
-                );
-                if spk_resp.clicked() {
-                    actions.toggle_mute = true;
-                }
-                x += 30.0;
-
-                // Volume slider
-                let vol_rect =
-                    Rect::from_min_max(Pos2::new(x, cy - 11.0), Pos2::new(x + 62.0, cy + 11.0));
-                let vol_resp =
-                    ui.interact(vol_rect, ui.id().with("vol_slider"), Sense::click_and_drag());
-                let vol_frac = if state.muted {
-                    0.0
-                } else {
-                    (state.volume / 150.0).clamp(0.0, 1.0) as f32
-                };
-                let vtrack =
-                    Rect::from_center_size(vol_rect.center(), Vec2::new(vol_rect.width(), 3.2));
-                painter.rect_filled(
-                    vtrack,
-                    CornerRadius::same(2),
-                    Color32::from_rgba_unmultiplied(255, 238, 220, 42),
-                );
-                painter.rect_filled(
-                    Rect::from_min_max(
-                        vtrack.min,
-                        Pos2::new(vtrack.left() + vtrack.width() * vol_frac, vtrack.bottom()),
-                    ),
-                    CornerRadius::same(2),
-                    ACCENT_AMBER,
-                );
-                let vthumb = Pos2::new(vtrack.left() + vtrack.width() * vol_frac, cy);
-                painter.circle_filled(
-                    vthumb,
-                    if vol_resp.hovered() || vol_resp.dragged() { 4.6 } else { 3.6 },
-                    THUMB_CREAM,
-                );
-                if vol_resp.clicked() || vol_resp.dragged() {
-                    if let Some(p) = vol_resp.interact_pointer_pos() {
-                        let f = ((p.x - vtrack.left()) / vtrack.width()).clamp(0.0, 1.0);
-                        actions.set_volume = Some((f * 150.0) as f64);
-                    }
-                }
-                x += 74.0;
-
-                // Aspect ratio icon: 2 nested rounded squares (A)
-                let ar_rect = Rect::from_center_size(Pos2::new(x + 13.0, cy), Vec2::splat(24.0));
-                let ar_resp = ui
-                    .interact(ar_rect, ui.id().with("ar_btn"), Sense::click())
-                    .on_hover_text(if state.lock_aspect {
-                        "Aspect ratio bloqueado (A para libre)"
-                    } else {
-                        "Resize libre (A para bloquear aspect ratio)"
-                    });
-                let ar_col = if state.lock_aspect {
-                    ACCENT_AMBER
-                } else if ar_resp.hovered() {
-                    THUMB_CREAM
-                } else {
-                    ICON_MUTED
-                };
-                draw_aspect_nested_icon(painter, ar_rect.center(), ar_col);
-                if ar_resp.clicked() {
-                    actions.toggle_aspect_lock = true;
-                }
-                x += 32.0;
-
-                // Speed button
-                let spd_rect =
-                    Rect::from_center_size(Pos2::new(x + 17.0, cy), Vec2::new(34.0, 24.0));
-                let spd_resp = ui
-                    .interact(spd_rect, ui.id().with("spd_btn"), Sense::click())
-                    .on_hover_text("Velocidad de reproducción");
-                let mut spd_str = format!("{:.2}", state.speed);
-                while spd_str.ends_with('0') {
-                    spd_str.pop();
-                }
-                if spd_str.ends_with('.') {
-                    spd_str.pop();
-                }
-                spd_str.push('x');
-                painter.text(
-                    spd_rect.center(),
-                    Align2::CENTER_CENTER,
-                    spd_str,
-                    FontId::monospace(11.5),
-                    if spd_resp.hovered() { THUMB_CREAM } else { ICON_MUTED },
-                );
-                if spd_resp.clicked() {
-                    let next = match state.speed {
-                        s if s < 0.9 => 1.0,
-                        s if s < 1.2 => 1.25,
-                        s if s < 1.45 => 1.5,
-                        s if s < 1.9 => 2.0,
-                        _ => 0.5,
-                    };
-                    actions.set_speed = Some(next);
-                }
-                x += 40.0;
-
-                // Open file button (O) — discreet
-                let open_rect = Rect::from_center_size(Pos2::new(x + 13.0, cy), Vec2::splat(24.0));
-                let open_resp = ui
-                    .interact(open_rect, ui.id().with("open_btn"), Sense::click())
-                    .on_hover_text("Abrir video (O)");
-                draw_open_icon(
-                    painter,
-                    open_rect.center(),
-                    if open_resp.hovered() { THUMB_CREAM } else { ICON_MUTED },
-                );
-                if open_resp.clicked() {
-                    actions.open_file_dialog = true;
-                }
-                x += 30.0;
-
-                // Playlist button (L) — discreet
-                let list_rect = Rect::from_center_size(Pos2::new(x + 13.0, cy), Vec2::splat(24.0));
-                let list_resp = ui
-                    .interact(list_rect, ui.id().with("list_btn"), Sense::click())
-                    .on_hover_text("Lista de videos (L)");
-                let list_col = if state.show_playlist {
-                    ACCENT_AMBER
-                } else if list_resp.hovered() {
-                    THUMB_CREAM
-                } else {
-                    ICON_MUTED
-                };
-                draw_playlist_icon(painter, list_rect.center(), list_col);
-                if list_resp.clicked() {
-                    actions.toggle_playlist = true;
-                }
-                x += 30.0;
-
-                // Fullscreen button (F / Enter) — discreet 4 corner brackets
-                let fs_rect = Rect::from_center_size(Pos2::new(x + 13.0, cy), Vec2::splat(24.0));
-                let fs_resp = ui
-                    .interact(fs_rect, ui.id().with("fs_btn"), Sense::click())
-                    .on_hover_text("Pantalla completa (F / Enter)");
-                draw_fullscreen_icon(
-                    painter,
-                    fs_rect.center(),
-                    if fs_resp.hovered() { THUMB_CREAM } else { ICON_COLOR },
-                );
-                if fs_resp.clicked() {
-                    actions.toggle_fullscreen = true;
-                }
+                right_cursor = more_rect.left() - 4.0;
             }
-        });
 
-    // --- COMPACT OVERFLOW POPUP MENU (...) ---
-    if state.show_overflow_menu && (bar_rect.width() - 28.0) < 460.0 {
-        let menu_w = 196.0_f32.min(screen.width() - 20.0);
-        let menu_h = 204.0;
-        let menu_pos = Pos2::new(
-            (bar_rect.right() - menu_w).max(10.0),
-            (bar_rect.top() - menu_h - 8.0).max(10.0),
+            // Draw visible controls right-aligned using shared renderer
+            let visible_w: f32 = bar_layout
+                .visible_on_bar
+                .iter()
+                .map(|c| c.bar_width())
+                .sum();
+            let mut x = (right_cursor - visible_w).max(left_anchor);
+            for &item in &bar_layout.visible_on_bar {
+                draw_control_item(ui, painter, item, x, cy, state, &mut actions, scroll_y, "bar");
+                x += item.bar_width();
+            }
+
+            bar_layout.overflow_items
+        })
+        .inner;
+
+    // --- PROGRESSIVE OVERFLOW POPUP MENU (identical icons & amber volume slider!) ---
+    if state.show_overflow_menu && !overflow_items.is_empty() {
+        let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
+        let pad_x = 12.0;
+        let pad_y = 8.0;
+        let row_h = 34.0;
+        let max_popup_w = (screen.width() - 20.0).max(150.0);
+
+        // Pack overflow items into 1 or 2 clean horizontal rows matching their exact bar widths
+        let mut rows: Vec<Vec<ControlItem>> = vec![Vec::new()];
+        let mut cur_w = 0.0_f32;
+        for &item in &overflow_items {
+            let iw = item.bar_width();
+            if !rows.last().unwrap().is_empty() && cur_w + iw > max_popup_w - pad_x * 2.0 {
+                rows.push(vec![item]);
+                cur_w = iw;
+            } else {
+                rows.last_mut().unwrap().push(item);
+                cur_w += iw;
+            }
+        }
+
+        let content_w = rows
+            .iter()
+            .map(|r| r.iter().map(|c| c.bar_width()).sum::<f32>())
+            .fold(0.0_f32, f32::max);
+        let popup_w = (content_w + pad_x * 2.0).min(max_popup_w);
+        let popup_h = rows.len() as f32 * row_h + pad_y * 2.0;
+        let popup_pos = Pos2::new(
+            (bar_rect.right() - popup_w).max(10.0),
+            (bar_rect.top() - popup_h - 8.0).max(10.0),
         );
-        let menu_rect = Rect::from_min_size(menu_pos, Vec2::new(menu_w, menu_h));
+        let popup_rect = Rect::from_min_size(popup_pos, Vec2::new(popup_w, popup_h));
+
         if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
-            if menu_rect.expand(8.0).contains(pos) {
+            if popup_rect.expand(8.0).contains(pos) {
                 actions.pointer_over_controls = true;
             }
         }
-        egui::Area::new(egui::Id::new("compact_overflow_menu"))
+
+        egui::Area::new(egui::Id::new("progressive_overflow_popup"))
             .order(egui::Order::Foreground)
-            .fixed_pos(menu_pos)
+            .fixed_pos(popup_pos)
             .show(ctx, |ui| {
-                let frame = egui::Frame::NONE
-                    .fill(Color32::from_rgba_unmultiplied(16, 13, 12, 228))
-                    .stroke(Stroke::new(1.0, GLASS_BORDER))
-                    .corner_radius(CornerRadius::same(14))
-                    .inner_margin(egui::Margin::symmetric(12, 10));
-                frame.show(ui, |ui| {
-                    ui.set_width(menu_w - 24.0);
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(popup_w, popup_h), Sense::hover());
+                let painter = ui.painter();
+                let radius = CornerRadius::same(16);
+                painter.rect_filled(
+                    rect,
+                    radius,
+                    Color32::from_rgba_unmultiplied(16, 13, 12, 224),
+                );
+                painter.rect_stroke(
+                    rect,
+                    radius,
+                    Stroke::new(1.0, GLASS_BORDER),
+                    StrokeKind::Inside,
+                );
 
-                    // Volume row
-                    ui.horizontal(|ui| {
-                        let mut vol = if state.muted { 0.0 } else { state.volume as f32 };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(if state.muted || state.volume <= 0.1 {
-                                        "Mute"
-                                    } else {
-                                        "Vol"
-                                    })
-                                    .size(11.5)
-                                    .color(ACCENT_AMBER),
-                                )
-                                .frame(false),
-                            )
-                            .clicked()
-                        {
-                            actions.toggle_mute = true;
-                        }
-                        ui.spacing_mut().slider_width = (menu_w - 86.0).max(60.0);
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut vol, 0.0..=150.0)
-                                    .show_value(false)
-                                    .trailing_fill(true),
-                            )
-                            .changed()
-                        {
-                            actions.set_volume = Some(vol as f64);
-                        }
-                    });
-
-                    ui.add_space(4.0);
-
-                    let row_btn = |ui: &mut egui::Ui, label: &str, active: bool| -> bool {
-                        let col = if active { ACCENT_AMBER } else { ICON_COLOR };
-                        ui.add(
-                            egui::Button::new(egui::RichText::new(label).size(12.2).color(col))
-                                .fill(if active {
-                                    Color32::from_rgba_unmultiplied(244, 166, 92, 24)
-                                } else {
-                                    Color32::TRANSPARENT
-                                })
-                                .corner_radius(CornerRadius::same(7))
-                                .min_size(Vec2::new(ui.available_width(), 26.0)),
-                        )
-                        .clicked()
-                    };
-
-                    if row_btn(
-                        ui,
-                        if state.loop_mode {
-                            "Repetir video: ON"
-                        } else {
-                            "Siguiente en lista"
-                        },
-                        state.loop_mode,
-                    ) {
-                        actions.toggle_loop = true;
+                for (r_idx, row) in rows.iter().enumerate() {
+                    let row_cy = rect.top() + pad_y + (r_idx as f32 + 0.5) * row_h;
+                    let mut x = rect.left() + pad_x;
+                    for &item in row {
+                        draw_control_item(
+                            ui,
+                            painter,
+                            item,
+                            x,
+                            row_cy,
+                            state,
+                            &mut actions,
+                            scroll_y,
+                            "popup",
+                        );
+                        x += item.bar_width();
                     }
-                    if row_btn(
-                        ui,
-                        if state.lock_aspect {
-                            "Aspect ratio: Bloqueado"
-                        } else {
-                            "Aspect ratio: Libre"
-                        },
-                        state.lock_aspect,
-                    ) {
-                        actions.toggle_aspect_lock = true;
-                    }
-                    if row_btn(
-                        ui,
-                        &format!("Velocidad: {:.2}x", state.speed)
-                            .replace(".00x", "x")
-                            .replace("0x", "x"),
-                        (state.speed - 1.0).abs() > 0.01,
-                    ) {
-                        let next = match state.speed {
-                            s if s < 0.9 => 1.0,
-                            s if s < 1.2 => 1.25,
-                            s if s < 1.45 => 1.5,
-                            s if s < 1.9 => 2.0,
-                            _ => 0.5,
-                        };
-                        actions.set_speed = Some(next);
-                    }
-                    if row_btn(ui, "Abrir video (O)", false) {
-                        actions.open_file_dialog = true;
-                        actions.toggle_overflow_menu = true;
-                    }
-                    if row_btn(ui, "Lista de videos (L)", state.show_playlist) {
-                        actions.toggle_playlist = true;
-                        actions.toggle_overflow_menu = true;
-                    }
-                });
+                }
             });
     }
 
     actions
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_control_item(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    item: ControlItem,
+    x: f32,
+    cy: f32,
+    state: &PlaybackState,
+    actions: &mut UiActions,
+    scroll_y: f32,
+    id_prefix: &str,
+) {
+    match item {
+        ControlItem::Loop => {
+            let rect = Rect::from_center_size(Pos2::new(x + 13.0, cy), Vec2::splat(24.0));
+            let resp = ui
+                .interact(rect, ui.id().with((id_prefix, "loop_btn")), Sense::click())
+                .on_hover_text(if state.loop_mode {
+                    "Repetir video actual (clic para pasar al siguiente)"
+                } else {
+                    "Siguiente video en lista al terminar (clic para repetir)"
+                });
+            let col = if state.loop_mode {
+                ACCENT_AMBER
+            } else if resp.hovered() {
+                THUMB_CREAM
+            } else {
+                ICON_MUTED
+            };
+            draw_loop_or_next_icon(painter, rect.center(), state.loop_mode, col);
+            if resp.clicked() {
+                actions.toggle_loop = true;
+            }
+        }
+        ControlItem::Volume => {
+            let spk_rect = Rect::from_center_size(Pos2::new(x + 12.0, cy), Vec2::splat(24.0));
+            let spk_resp = ui
+                .interact(spk_rect, ui.id().with((id_prefix, "mute_btn")), Sense::click())
+                .on_hover_text("Silenciar (M)");
+            draw_speaker_icon(
+                painter,
+                spk_rect.center(),
+                state.muted || state.volume <= 0.1,
+                if spk_resp.hovered() { THUMB_CREAM } else { ICON_COLOR },
+            );
+            if spk_resp.clicked() {
+                actions.toggle_mute = true;
+            }
+
+            let vol_x = x + 30.0;
+            let vol_rect =
+                Rect::from_min_max(Pos2::new(vol_x, cy - 11.0), Pos2::new(vol_x + 62.0, cy + 11.0));
+            let vol_resp = ui.interact(
+                vol_rect,
+                ui.id().with((id_prefix, "vol_slider")),
+                Sense::click_and_drag(),
+            );
+            let vol_frac = if state.muted {
+                0.0
+            } else {
+                (state.volume / 150.0).clamp(0.0, 1.0) as f32
+            };
+            let vtrack =
+                Rect::from_center_size(vol_rect.center(), Vec2::new(vol_rect.width(), 3.2));
+            painter.rect_filled(
+                vtrack,
+                CornerRadius::same(2),
+                Color32::from_rgba_unmultiplied(255, 238, 220, 42),
+            );
+            painter.rect_filled(
+                Rect::from_min_max(
+                    vtrack.min,
+                    Pos2::new(vtrack.left() + vtrack.width() * vol_frac, vtrack.bottom()),
+                ),
+                CornerRadius::same(2),
+                ACCENT_AMBER,
+            );
+            let vthumb = Pos2::new(vtrack.left() + vtrack.width() * vol_frac, cy);
+            painter.circle_filled(
+                vthumb,
+                if vol_resp.hovered() || vol_resp.dragged() { 4.6 } else { 3.6 },
+                THUMB_CREAM,
+            );
+            if vol_resp.clicked() || vol_resp.dragged() {
+                if let Some(p) = vol_resp.interact_pointer_pos() {
+                    let f = ((p.x - vtrack.left()) / vtrack.width()).clamp(0.0, 1.0);
+                    actions.set_volume = Some((f * 150.0) as f64);
+                }
+            }
+            // Mouse wheel scroll on volume slider (works both on bar AND inside overflow popup!)
+            if (vol_resp.hovered() || spk_resp.hovered()) && scroll_y.abs() > 0.01 {
+                let new_vol = (state.volume + (scroll_y.signum() as f64) * 5.0).clamp(0.0, 150.0);
+                actions.set_volume = Some(new_vol);
+            }
+        }
+        ControlItem::Aspect => {
+            let rect = Rect::from_center_size(Pos2::new(x + 13.0, cy), Vec2::splat(24.0));
+            let resp = ui
+                .interact(rect, ui.id().with((id_prefix, "ar_btn")), Sense::click())
+                .on_hover_text(if state.lock_aspect {
+                    "Aspect ratio bloqueado (A para libre)"
+                } else {
+                    "Resize libre (A para bloquear aspect ratio)"
+                });
+            let col = if state.lock_aspect {
+                ACCENT_AMBER
+            } else if resp.hovered() {
+                THUMB_CREAM
+            } else {
+                ICON_MUTED
+            };
+            draw_aspect_nested_icon(painter, rect.center(), col);
+            if resp.clicked() {
+                actions.toggle_aspect_lock = true;
+            }
+        }
+        ControlItem::Speed => {
+            let rect = Rect::from_center_size(Pos2::new(x + 17.0, cy), Vec2::new(34.0, 24.0));
+            let resp = ui
+                .interact(rect, ui.id().with((id_prefix, "spd_btn")), Sense::click())
+                .on_hover_text("Velocidad de reproducción");
+            let mut spd_str = format!("{:.2}", state.speed);
+            while spd_str.ends_with('0') {
+                spd_str.pop();
+            }
+            if spd_str.ends_with('.') {
+                spd_str.pop();
+            }
+            spd_str.push('x');
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                spd_str,
+                FontId::monospace(11.5),
+                if resp.hovered() { THUMB_CREAM } else { ICON_MUTED },
+            );
+            if resp.clicked() {
+                let next = match state.speed {
+                    s if s < 0.9 => 1.0,
+                    s if s < 1.2 => 1.25,
+                    s if s < 1.45 => 1.5,
+                    s if s < 1.9 => 2.0,
+                    _ => 0.5,
+                };
+                actions.set_speed = Some(next);
+            }
+        }
+        ControlItem::Open => {
+            let rect = Rect::from_center_size(Pos2::new(x + 13.0, cy), Vec2::splat(24.0));
+            let resp = ui
+                .interact(rect, ui.id().with((id_prefix, "open_btn")), Sense::click())
+                .on_hover_text("Abrir video (O)");
+            draw_open_icon(
+                painter,
+                rect.center(),
+                if resp.hovered() { THUMB_CREAM } else { ICON_MUTED },
+            );
+            if resp.clicked() {
+                actions.open_file_dialog = true;
+            }
+        }
+        ControlItem::Playlist => {
+            let rect = Rect::from_center_size(Pos2::new(x + 13.0, cy), Vec2::splat(24.0));
+            let resp = ui
+                .interact(rect, ui.id().with((id_prefix, "list_btn")), Sense::click())
+                .on_hover_text("Lista de videos (L)");
+            let col = if state.show_playlist {
+                ACCENT_AMBER
+            } else if resp.hovered() {
+                THUMB_CREAM
+            } else {
+                ICON_MUTED
+            };
+            draw_playlist_icon(painter, rect.center(), col);
+            if resp.clicked() {
+                actions.toggle_playlist = true;
+            }
+        }
+    }
 }
 
 fn draw_play_pause_icon(painter: &egui::Painter, c: Pos2, paused: bool) {
